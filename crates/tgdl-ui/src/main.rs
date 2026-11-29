@@ -1,3 +1,4 @@
+use dioxus::desktop::use_window;
 use dioxus::prelude::*;
 use futures_channel::mpsc::UnboundedSender;
 use futures_util::StreamExt;
@@ -6,12 +7,14 @@ use std::time::Instant;
 use tgdl_core::bots::{QueuedFile, add_bots, ensure_chat, listener};
 use tgdl_core::source::ChunkSource;
 use tgdl_core::source::telegram::TelegramSource;
-use tgdl_core::{BotPool, Config, DownloadPlan, FileMeta, Scheduler, SchedulerOptions, verify};
+use tgdl_core::{
+    BotConfig, BotPool, Config, DownloadPlan, FileMeta, Scheduler, SchedulerOptions, verify,
+};
 use tokio::sync::mpsc as tokio_mpsc;
 
 const CHEVRON_PATH: &str =
     "M18 8L12.2278 14.7343C12.108 14.8739 11.892 14.8739 11.7722 14.7343L6 8";
-const UPLOAD_PATH: &str = "M445.767,308.42l-53.374-76.49v-20.656v-11.366V97.241c0-6.669-2.604-12.94-7.318-17.645L312.787,7.301C308.073,2.588,301.796,0,295.149,0H77.597C54.161,0,35.103,19.066,35.103,42.494V425.68c0,23.427,19.059,42.494,42.494,42.494h159.307h39.714c1.902,2.54,3.915,5,6.232,7.205c10.033,9.593,23.547,15.576,38.501,15.576c26.935,0-1.247,0,34.363,0c14.936,0,28.483-5.982,38.517-15.576c11.693-11.159,17.348-25.825,17.348-40.29v-40.06c16.216-3.418,30.114-13.866,37.91-28.811C459.151,347.704,457.731,325.554,445.767,308.42z M170.095,414.872H87.422V53.302h175.681v46.752c0,16.655,13.547,30.209,30.209,30.209h46.76v66.377h-0.255v0.039c-17.685-0.415-35.529,7.285-46.934,23.46l-61.586,88.28c-11.965,17.134-13.387,39.284-3.722,57.799c7.795,14.945,21.692,25.393,37.91,28.811v19.842h-10.29H170.095z M410.316,345.771c-2.03,3.866-5.99,6.271-10.337,6.271h-0.016h-32.575v83.048c0,6.437-5.239,11.662-11.659,11.662h-0.017H321.35h-0.017c-6.423,0-11.662-5.225-11.662-11.662v-83.048h-32.574h-0.016c-4.346,0-8.308-2.405-10.336-6.271c-2.012-3.866-1.725-8.49,0.783-12.07l61.424-88.064c2.189-3.123,5.769-4.984,9.57-4.984h0.017c3.802,0,7.38,1.861,9.568,4.984l61.427,88.064C412.04,337.28,412.328,341.905,410.316,345.771z";
+const GEAR_PATH: &str = "M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.06-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94L14.4 2.81c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41L9.25 5.35c-.59.24-1.13.56-1.62.94L5.24 5.33c-.22-.08-.47 0-.59.22L2.73 8.87c-.11.2-.06.47.13.61l2.03 1.58c-.04.3-.06.62-.06.94s.02.64.06.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .43-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.11-.2.06-.47-.12-.61l-2.03-1.58zM12 15.6a3.6 3.6 0 1 1 0-7.2 3.6 3.6 0 0 1 0 7.2z";
 
 static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 static EVENT_TX: OnceLock<RwLock<Option<UnboundedSender<UiEvent>>>> = OnceLock::new();
@@ -115,14 +118,59 @@ fn ChevronDown() -> Element {
 }
 
 #[component]
-fn UploadFile() -> Element {
+fn GearIcon() -> Element {
     rsx! {
         svg {
-            width: "34",
-            height: "34",
-            view_box: "0 0 490.955 490.955",
+            width: "14",
+            height: "14",
+            view_box: "0 0 24 24",
             fill: "currentColor",
-            path { d: UPLOAD_PATH }
+            path { d: GEAR_PATH }
+        }
+    }
+}
+
+#[component]
+fn MinimizeIcon() -> Element {
+    rsx! {
+        svg {
+            width: "12",
+            height: "12",
+            view_box: "0 0 12 12",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "1",
+            path { d: "M2 6H10" }
+        }
+    }
+}
+
+#[component]
+fn MaximizeIcon() -> Element {
+    rsx! {
+        svg {
+            width: "12",
+            height: "12",
+            view_box: "0 0 12 12",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "1",
+            path { d: "M2.5 2.5H9.5V9.5H2.5Z" }
+        }
+    }
+}
+
+#[component]
+fn CloseIcon() -> Element {
+    rsx! {
+        svg {
+            width: "12",
+            height: "12",
+            view_box: "0 0 12 12",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "1",
+            path { d: "M2 2L10 10M10 2L2 10" }
         }
     }
 }
@@ -281,17 +329,21 @@ fn toolbar_button(active: bool) -> &'static str {
 }
 
 fn main() {
-    let cfg = dioxus::desktop::Config::default().with_window(
-        dioxus::desktop::WindowBuilder::new()
-            .with_title("TG Download Manager")
-            .with_inner_size(dioxus::desktop::LogicalSize::new(1138.0, 679.0))
-            .with_min_inner_size(dioxus::desktop::LogicalSize::new(900.0, 560.0)),
-    );
+    let cfg = dioxus::desktop::Config::default()
+        .with_menu(None)
+        .with_window(
+            dioxus::desktop::WindowBuilder::new()
+                .with_title("TG Download Manager")
+                .with_decorations(false)
+                .with_inner_size(dioxus::desktop::LogicalSize::new(1138.0, 679.0))
+                .with_min_inner_size(dioxus::desktop::LogicalSize::new(900.0, 560.0)),
+        );
     dioxus::LaunchBuilder::desktop().with_cfg(cfg).launch(App);
 }
 
 #[component]
 fn App() -> Element {
+    let desktop = use_window();
     let (initial_config, initial_status) = use_hook(|| match Config::load() {
         Ok(cfg) => {
             let status = if cfg.telegram.api_id == 0 {
@@ -323,11 +375,9 @@ fn App() -> Element {
         )
     };
     let mut downloads = use_signal(Vec::new);
-    let mut show_new = use_signal(|| false);
     let mut show_settings = use_signal(|| false);
     let mut listener_started = use_signal(|| false);
     let mut next_id = use_signal(|| 1usize);
-    let mut link = use_signal(String::new);
     let mut api_id = use_signal(|| defaults.0.clone());
     let mut api_hash = use_signal(|| defaults.1.clone());
     let mut output = use_signal(|| defaults.2.clone());
@@ -410,10 +460,11 @@ fn App() -> Element {
                     let mut cfg = config.read().clone();
                     cfg.chat.chat_id = Some(id);
                     cfg.chat.access_hash = Some(access_hash);
+                    let bot_count = cfg.bots.len();
                     match cfg.save() {
                         Ok(()) => {
                             config.set(cfg);
-                            status.set(format!("Chat ready: {id}"));
+                            status.set(format!("Chat ready: {id} with {bot_count} bot(s)"));
                         }
                         Err(e) => status.set(format!("Chat created but save failed: {e}")),
                     }
@@ -435,31 +486,6 @@ fn App() -> Element {
         }
     });
 
-    let launch_download = move |id: usize, download_link: String, out: String| {
-        let cfg = config.read().clone();
-        runtime().spawn(async move {
-            if let Err(e) = run_download(cfg, download_link, out, id).await {
-                send_event(UiEvent::Failed(id, e));
-            }
-        });
-    };
-
-    let mut start_download = move || {
-        let value = link.read().clone();
-        if value.trim().is_empty() {
-            status.set("Enter a Telegram link".into());
-            return;
-        }
-        let id = *next_id.read();
-        next_id.set(id + 1);
-        downloads
-            .write()
-            .push(DownloadRow::new(id, value.clone(), None));
-        show_new.set(false);
-        status.set("Resolving file...".into());
-        launch_download(id, value, output.read().clone());
-    };
-
     let mut save_settings = move || {
         let mut cfg = config.read().clone();
         cfg.telegram.api_id = api_id.read().parse().unwrap_or(0);
@@ -471,10 +497,14 @@ fn App() -> Element {
         cfg.chat.title = chat_title.read().clone();
         let names = bot_names.read().clone();
         let tokens = bot_tokens.read().clone();
-        for (i, bot) in cfg.bots.iter_mut().enumerate() {
-            bot.username = names.get(i).cloned().unwrap_or_default();
-            bot.token = tokens.get(i).cloned().unwrap_or_default();
-        }
+        let bot_count = names.len().max(tokens.len());
+        cfg.bots = (0..bot_count)
+            .map(|i| BotConfig {
+                name: format!("bot{}", i + 1),
+                username: names.get(i).cloned().unwrap_or_default(),
+                token: tokens.get(i).cloned().unwrap_or_default(),
+            })
+            .collect();
         match cfg.save() {
             Ok(()) => {
                 config.set(cfg);
@@ -544,7 +574,22 @@ fn App() -> Element {
 
     let name_values = bot_names.read().clone();
     let token_values = bot_tokens.read().clone();
+    let chat_summary = {
+        let chat_id = config
+            .read()
+            .chat
+            .chat_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "not set".into());
+        format!(
+            "Chat: {chat_id} | bots: {} | all bots join this chat",
+            name_values.len()
+        )
+    };
     let mut settings_fields = vec![
+        rsx! {
+            div { style: "padding:8px 10px;border:1px solid #2e2e2e;border-radius:6px;background:#141414;color:#6f6f6f;font-size:12px;", "{chat_summary}" }
+        },
         rsx! { Field { label: "API ID", value: api_id.read().clone(), oninput: move |v| api_id.set(v) } },
         rsx! { Field { label: "API hash", value: api_hash.read().clone(), oninput: move |v| api_hash.set(v) } },
         rsx! { Field { label: "Output directory", value: output.read().clone(), oninput: move |v| output.set(v) } },
@@ -577,49 +622,87 @@ fn App() -> Element {
                 }
             }
         });
-    }
-
-    let mut all_rows = row_elements;
-    if all_rows.is_empty() {
-        all_rows.push(rsx! {
-            div {
-                style: "flex:1;display:flex;align-items:center;justify-content:center;gap:10px;color:#6f6f6f;font-size:14px;",
-                UploadFile {}
-                span { "Drag-and-drop URL or torrent file" }
+        let remove_idx = idx;
+        settings_fields.push(rsx! {
+            button {
+                style: toolbar_button(false),
+                onclick: move |_| {
+                    let mut names = bot_names.write();
+                    if remove_idx < names.len() {
+                        names.remove(remove_idx);
+                    }
+                    let mut tokens = bot_tokens.write();
+                    if remove_idx < tokens.len() {
+                        tokens.remove(remove_idx);
+                    }
+                },
+                {format!("Remove bot {}", i + 1)}
             }
         });
     }
+    settings_fields.push(rsx! {
+        button {
+            style: toolbar_button(false),
+            onclick: move |_| {
+                bot_names.write().push(String::new());
+                bot_tokens.write().push(String::new());
+            },
+            "+ Add bot"
+        }
+    });
 
+    let drag_desktop = desktop.clone();
+    let minimize_desktop = desktop.clone();
+    let maximize_desktop = desktop.clone();
+    let close_desktop = desktop.clone();
     rsx! {
         div { style: "width:100vw;height:100vh;display:flex;flex-direction:column;background:#151515;box-sizing:border-box;overflow:hidden;",
-            style { "body {{ margin:0; background:#151515; color:#d8d8d8; font-family:'Segoe UI',sans-serif; }}" }
-            div { style: "height:36px;flex-shrink:0;display:flex;align-items:center;gap:8px;padding:0 12px;background:#181818;",
-                div { style: "width:14px;height:14px;border-radius:3px;background:#58c4f6;" }
+            style { "body {{ margin:0; background:#151515; color:#d8d8d8; font-family:'Segoe UI',sans-serif; }} .titlebar-button {{ -webkit-app-region:no-drag; width:46px; height:32px; border:0; background:transparent; color:#d8d8d8; font-size:12px; display:flex; align-items:center; justify-content:center; cursor:default; }} .titlebar-button:hover {{ background:#2e2e2e; }} .titlebar-close:hover {{ background:#c42b1c; color:#ffffff; }}" }
+            div {
+                style: "-webkit-app-region:drag; height:32px; flex-shrink:0; display:flex; align-items:center; gap:8px; padding:0 0 0 12px; background:#202020; border-bottom:1px solid #2b2b2b; user-select:none;",
+                onmousedown: move |_| drag_desktop.drag(),
+                div { style: "width:14px;height:14px;border-radius:3px;background:#58c4f6;display:flex;align-items:center;justify-content:center;color:#001018;font-size:9px;font-weight:700;", "X" }
                 div { style: "font-size:12px;color:#e6e6e6;", "TG Download Manager" }
+                div { style: "flex:1;" }
+                button {
+                    class: "titlebar-button",
+                    onmousedown: |evt| evt.stop_propagation(),
+                    onclick: move |_| show_settings.set(true),
+                    title: "Settings",
+                    GearIcon {}
+                }
+                button {
+                    class: "titlebar-button",
+                    onmousedown: |evt| evt.stop_propagation(),
+                    onclick: move |_| minimize_desktop.window.set_minimized(true),
+                    MinimizeIcon {}
+                }
+                button {
+                    class: "titlebar-button",
+                    onmousedown: |evt| evt.stop_propagation(),
+                    onclick: move |_| maximize_desktop.toggle_maximized(),
+                    MaximizeIcon {}
+                }
+                button {
+                    class: "titlebar-button titlebar-close",
+                    onmousedown: |evt| evt.stop_propagation(),
+                    onclick: move |_| close_desktop.close(),
+                    CloseIcon {}
+                }
             }
             div { style: "height:44px;flex-shrink:0;display:flex;align-items:center;gap:8px;padding:0 12px;",
                 button { style: toolbar_button(false), onclick: move |_| {}, ChevronDown {} }
                 button { style: toolbar_button(false), onclick: move |_| {}, "Newest", ChevronDown {} }
                 button { style: toolbar_button(false), onclick: move |_| {}, "All files", ChevronDown {} }
                 div { style: "flex:1;" }
-                button {
-                    style: toolbar_button(false),
-                    onclick: move |_| show_settings.set(true),
-                    "Settings"
-                }
-                button {
-                    style: "height:32px;padding:0 16px;border:0;border-radius:6px;background:#58c4f6;color:#001018;font-size:12px;font-weight:600;cursor:pointer;",
-                    onclick: move |_| show_new.set(true),
-                    "+ Add download"
-                }
                 input {
                     style: "width:230px;height:32px;padding:0 10px;border:1px solid #2e2e2e;border-radius:6px;background:#1c1c1c;color:#d8d8d8;box-sizing:border-box;outline:none;",
                     placeholder: "Search in downloads...",
                 }
                 button { style: toolbar_button(false), onclick: move |_| {}, "=" }
             }
-            div { style: "flex:1;min-height:0;margin:0 12px 4px 12px;border:1px dashed #4a4a4a;border-radius:8px;padding:8px;display:flex;flex-direction:column;gap:8px;overflow:auto;",
-                {all_rows.into_iter()}
+            div { style: "flex:1;min-height:0;margin:0 12px 4px 12px;border:1px solid #2e2e2e;border-radius:8px;padding:8px;display:flex;flex-direction:column;gap:8px;overflow:auto;",
+                {row_elements.into_iter()}
             }
             div { style: "height:36px;flex-shrink:0;display:flex;align-items:center;gap:8px;padding:0 12px;background:#1a1a1a;border-top:1px solid #2e2e2e;font-size:12px;color:#6f6f6f;",
                 span { style: "padding:2px 8px;border:1px solid #3a3a3a;border-radius:4px;background:#222222;color:#6f6f6f;", "OFF" }
@@ -629,27 +712,6 @@ fn App() -> Element {
                 span { style: "color:#6f6f6f;", "{status}" }
                 div { style: "flex:1;" }
                 span { style: "padding:3px 10px;border:1px solid #2f6b4a;border-radius:5px;background:#183024;color:#4ade80;", "o Support the project" }
-            }
-            if show_new() {
-                div { style: "position:absolute;inset:0;background:rgba(0,0,0,0.45);display:flex;align-items:center;justify-content:center;",
-                    div { style: "width:520px;padding:20px;border:1px solid #2e2e2e;border-radius:10px;background:#1c1c1c;display:flex;flex-direction:column;gap:16px;box-shadow:0 12px 40px rgba(0,0,0,0.5);",
-                        div { style: "font-size:18px;font-weight:600;", "New download" }
-                        Field { label: "Telegram message link", value: link.read().clone(), oninput: move |v| link.set(v) }
-                        Field { label: "Output directory", value: output.read().clone(), oninput: move |v| output.set(v) }
-                        div { style: "display:flex;justify-content:flex-end;gap:8px;",
-                            button {
-                                style: toolbar_button(false),
-                                onclick: move |_| show_new.set(false),
-                                "Cancel"
-                            }
-                            button {
-                                style: "height:32px;padding:0 16px;border:0;border-radius:6px;background:#58c4f6;color:#001018;font-size:12px;font-weight:600;cursor:pointer;",
-                                onclick: move |_| start_download(),
-                                "Start"
-                            }
-                        }
-                    }
-                }
             }
             if show_settings() {
                 div { style: "position:absolute;inset:0;background:rgba(0,0,0,0.45);display:flex;align-items:center;justify-content:center;",
