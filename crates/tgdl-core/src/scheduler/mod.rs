@@ -254,6 +254,29 @@ impl Scheduler {
         let capacity = options.max_global_concurrency.saturating_mul(2).max(1);
         let (tx, mut rx) = mpsc::channel::<worker::CompletedChunk>(capacity);
 
+        let ticker_shared = Arc::clone(&shared);
+        let _ticker = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                interval.tick().await;
+                if ticker_shared.is_cancelled()
+                    || ticker_shared.remaining.load(Ordering::SeqCst) == 0
+                {
+                    break;
+                }
+                if let Some(progress_tx) = &ticker_shared.progress_tx {
+                    let per_source = (0..ticker_shared.progress.source_count())
+                        .map(|source| ticker_shared.progress.source_bytes(source))
+                        .collect();
+                    let _ = progress_tx.send(ProgressUpdate {
+                        downloaded: ticker_shared.progress.downloaded(),
+                        total: ticker_shared.plan.meta.size,
+                        per_source,
+                    });
+                }
+            }
+        });
+
         let writer_shared = Arc::clone(&shared);
         let writer_plan = Arc::clone(&shared.plan);
         let writer_store = Arc::clone(&store);
