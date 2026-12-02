@@ -42,6 +42,11 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+}
+
 #[repr(C)]
 #[derive(Default)]
 struct WinSystemTime {
@@ -321,9 +326,15 @@ impl AppView {
                 let now = Instant::now();
                 let elapsed = now.duration_since(row.last_at).as_secs_f64().max(0.001);
                 let delta = update.downloaded.saturating_sub(row.last_bytes);
-                row.speed = delta as f64 / elapsed;
-                row.last_bytes = update.downloaded;
-                row.last_at = now;
+                if delta > 0 {
+                    row.speed = delta as f64 / elapsed;
+                    row.last_bytes = update.downloaded;
+                    row.last_at = now;
+                } else if elapsed >= 1.5 {
+                    row.speed = 0.0;
+                    row.last_bytes = update.downloaded;
+                    row.last_at = now;
+                }
                 row.downloaded = update.downloaded;
                 row.size = update.total;
                 row.per_source = update.per_source;
@@ -908,8 +919,27 @@ impl Render for AppView {
                             .xsmall()
                             .text_color(text)
                             .accessibility_label("Close")
-                            .on_click(cx.listener(|_, _, window, _cx| {
-                                window.remove_window();
+                            .on_click(cx.listener(|this, _, window, _cx| {
+                                let clients = this.shared_clients.clone();
+                                if let Ok(handle) = HasWindowHandle::window_handle(window)
+                                    && let RawWindowHandle::Win32(win32) = handle.as_raw()
+                                {
+                                    unsafe {
+                                        let _ = ShowWindow(win32.hwnd.get(), 0);
+                                    }
+                                } else {
+                                    window.remove_window();
+                                }
+                                std::thread::spawn(move || {
+                                    if let Some(shared) = clients {
+                                        for (name, client) in shared.bots() {
+                                            tracing::info!(bot = %name, "ui: disconnecting bot");
+                                            client.disconnect();
+                                        }
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                                    std::process::exit(0);
+                                });
                             })),
                     ),
             )
