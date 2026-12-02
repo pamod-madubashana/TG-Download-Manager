@@ -3,11 +3,11 @@ use clap::Parser;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tgdl_core::bots::{add_bots, ensure_chat, listener};
+use tgdl_core::download::{DownloadManager, ManagerOptions, verify_access};
 use tgdl_core::scheduler::SchedulerOptions;
 use tgdl_core::source::ChunkSource;
-use tgdl_core::{
-    Config, DownloadPlan, bots::BotPool, model::FileMeta, scheduler::Scheduler, verify,
-};
+use tgdl_core::source::telegram::TelegramSource;
+use tgdl_core::{Config, DownloadPlan, bots::BotPool, model::FileMeta, scheduler::Scheduler};
 
 mod args;
 mod ui;
@@ -33,7 +33,12 @@ async fn main() -> Result<()> {
                 .first()
                 .ok_or_else(|| anyhow::anyhow!("no bots configured"))?;
             let chat = ensure_chat(&bot.client, &cfg).await?;
-            add_bots(&bot.client, chat, &cfg).await?;
+            let usernames = pool
+                .bots
+                .iter()
+                .map(|bot| bot.username.clone())
+                .collect::<Vec<_>>();
+            add_bots(&bot.client, chat, &usernames).await?;
             cfg.chat.chat_id = Some(chat.id);
             cfg.chat.access_hash = Some(chat.access_hash);
             cfg.save()?;
@@ -45,14 +50,22 @@ async fn main() -> Result<()> {
                 .chat
                 .chat_id
                 .ok_or_else(|| anyhow::anyhow!("run setup first"))?;
-            let updates = pool
-                .take_updates(0)
-                .ok_or_else(|| anyhow::anyhow!("update stream already used"))?;
-            let bot = pool
-                .first()
-                .ok_or_else(|| anyhow::anyhow!("no bots configured"))?;
+            let clients = pool
+                .bots
+                .iter()
+                .map(|bot| bot.client.clone())
+                .collect::<Vec<_>>();
+            if clients.is_empty() {
+                anyhow::bail!("no bots configured");
+            }
+            let updates = (0..pool.bots.len())
+                .filter_map(|index| pool.take_updates(index))
+                .collect::<Vec<_>>();
+            if updates.len() != clients.len() {
+                anyhow::bail!("update streams already used");
+            }
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            tokio::spawn(listener::listen(bot.client.clone(), updates, chat_id, tx));
+            tokio::spawn(listener::listen(clients, updates, chat_id, tx));
             while let Some(file) = rx.recv().await {
                 println!("queued {} ({})", file.name, file.link);
             }
@@ -67,24 +80,39 @@ async fn main() -> Result<()> {
                 anyhow::bail!("no bots configured");
             }
 
+            let mut manager = DownloadManager::new(ManagerOptions {
+                retry_base: std::time::Duration::from_millis(50),
+                max_attempts: cfg.download.max_attempts_per_chunk.max(1),
+                slots_per_bot: cfg.download.slots_per_bot.max(1),
+                max_global_concurrency: cfg.download.max_global_concurrency.max(1),
+                ..ManagerOptions::default()
+            });
+            manager.transition(tgdl_core::download::DownloadState::Probing)?;
             let mut sources: Vec<Arc<dyn ChunkSource>> = Vec::new();
             let mut meta: Option<FileMeta> = None;
             let mut filename = String::from("download.bin");
             for bot in &pool.bots {
-                let source =
-                    tgdl_core::source::telegram::TelegramSource::resolve(bot.client.clone(), &link)
-                        .await?;
+                let source = TelegramSource::resolve_with_request_size(
+                    bot.client.clone(),
+                    &link,
+                    cfg.request_size_bytes(),
+                )
+                .await?;
                 if meta.is_none() {
                     filename = source.file_name.clone();
                     meta = Some(FileMeta {
                         unique_id: source.meta_unique_id(),
                         size: source.size,
-                        chunk_size: cfg.chunk_size_bytes().min(512 * 1024),
+                        chunk_size: cfg.chunk_size_bytes(),
                     });
                 }
                 sources.push(Arc::new(source));
             }
             let meta = meta.expect("source");
+            for source in &sources {
+                verify_access(source.as_ref(), meta.size).await?;
+            }
+            manager.transition(tgdl_core::download::DownloadState::Planning)?;
             let plan = DownloadPlan::new(meta.clone());
             if dry_run {
                 println!(
@@ -99,15 +127,20 @@ async fn main() -> Result<()> {
             let out_dir = output.unwrap_or_else(|| PathBuf::from(&cfg.download.output_dir));
             tokio::fs::create_dir_all(&out_dir).await?;
             let part_path = out_dir.join(format!("{filename}.part"));
+            let final_path = out_dir.join(filename);
+            let state_path = part_path.with_extension("state");
             let options = SchedulerOptions {
                 slots_per_bot: cfg.download.slots_per_bot.max(1),
                 max_attempts: cfg.download.max_attempts_per_chunk.max(1),
+                max_global_concurrency: cfg.download.max_global_concurrency.max(1),
+                recovery_path: Some(state_path),
                 ..Default::default()
             };
+            manager.transition(tgdl_core::download::DownloadState::Downloading)?;
             let stats = Scheduler::run(sources, &plan, &part_path, None, options).await?;
-            verify::verify_size(&part_path, meta.size)?;
-            let final_path = out_dir.join(filename);
-            tokio::fs::rename(&part_path, &final_path).await?;
+            manager.stats = Some(stats);
+            manager.finish(&part_path, &final_path, meta.size).await?;
+            let stats = manager.stats.take().expect("stats");
 
             println!(
                 "saved {} ({} bytes)",
