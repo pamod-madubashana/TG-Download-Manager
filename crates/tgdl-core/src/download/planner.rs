@@ -2,7 +2,7 @@ use crate::model::{ChunkRange, FileMeta};
 
 pub const MIB: u64 = 1024 * 1024;
 pub const MIN_REQUEST: u64 = 1024;
-pub const MAX_REQUEST: u64 = MIB;
+pub const MAX_REQUEST: u64 = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestPart {

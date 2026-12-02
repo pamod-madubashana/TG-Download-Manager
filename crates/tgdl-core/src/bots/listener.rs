@@ -73,58 +73,59 @@ fn normalize_chat_id(id: i64) -> Option<i64> {
         .and_then(PeerId::bare_id)
 }
 
-fn file_identity(media: &Media) -> Option<String> {
-    match media {
-        Media::Document(document) => document
-            .raw
-            .document
-            .as_ref()
-            .map(|raw| format!("document:{}", raw.id())),
-        Media::Photo(photo) => photo
-            .raw
-            .photo
-            .as_ref()
-            .map(|raw| format!("photo:{}", raw.id())),
-        Media::Sticker(sticker) => sticker
-            .document
-            .raw
-            .document
-            .as_ref()
-            .map(|raw| format!("document:{}", raw.id())),
-        _ => None,
-    }
-}
-
 pub async fn listen(
     clients: Vec<Client>,
     updates: Vec<Receiver<UpdatesLike>>,
+    labels: Vec<String>,
     chat_id: i64,
     tx: UnboundedSender<QueuedFile>,
 ) -> Result<(), DownloadError> {
     let Some(chat_id) = normalize_chat_id(chat_id) else {
+        tracing::error!(chat_id, "listener: invalid chat id");
         return Err(DownloadError::Config(format!("invalid chat id: {chat_id}")));
     };
-    if clients.is_empty() || clients.len() != updates.len() {
+    tracing::info!(chat_id, bots = clients.len(), "listener: starting");
+    if clients.is_empty() || clients.len() != updates.len() || clients.len() != labels.len() {
+        tracing::error!(
+            chat_id,
+            peers = clients.len(),
+            streams = updates.len(),
+            labels = labels.len(),
+            "listener: invalid source setup"
+        );
         return Err(DownloadError::Config(
             "listener requires one update stream per bot".into(),
         ));
     }
     let store = SeenStore::open(PathBuf::from(format!("sessions/listener-{chat_id}.seen")))?;
+    tracing::info!(
+        chat_id,
+        seen = store.keys.len(),
+        "listener: loaded seen state"
+    );
     let seen = Arc::new(Mutex::new(store));
     let mut tasks = JoinSet::new();
-    for (client, updates) in clients.into_iter().zip(updates) {
+    for ((client, updates), label) in clients.into_iter().zip(updates).zip(labels) {
+        tracing::info!(chat_id, bot = %label, "listener: starting bot stream");
         let tx = tx.clone();
         let seen = seen.clone();
-        tasks.spawn(listen_stream(client, updates, chat_id, tx, seen));
+        tasks.spawn(listen_stream(client, updates, label, chat_id, tx, seen));
     }
+    tracing::info!(
+        chat_id,
+        tasks = tasks.len(),
+        "listener: update streams started"
+    );
     while let Some(result) = tasks.join_next().await {
         match result {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
+                tracing::error!(chat_id, error = %e, "listener: stream failed");
                 tasks.abort_all();
                 return Err(e);
             }
             Err(e) => {
+                tracing::error!(chat_id, error = %e, "listener: stream task panicked");
                 tasks.abort_all();
                 return Err(DownloadError::Telegram(format!(
                     "listener task failed: {e}"
@@ -138,6 +139,7 @@ pub async fn listen(
 async fn listen_stream(
     client: Client,
     updates: Receiver<UpdatesLike>,
+    label: String,
     chat_id: i64,
     tx: UnboundedSender<QueuedFile>,
     seen: Arc<Mutex<SeenStore>>,
@@ -145,36 +147,84 @@ async fn listen_stream(
     let mut stream = client
         .stream_updates(updates, UpdatesConfiguration { catch_up: true })
         .await
-        .map_err(|e| DownloadError::Telegram(e.to_string()))?;
+        .map_err(|e| {
+            tracing::error!(chat_id, bot = %label, error = %e, "listener: open stream failed");
+            DownloadError::Telegram(e.to_string())
+        })?;
+    tracing::info!(chat_id, bot = %label, "listener: update stream opened");
     loop {
-        let update = stream
-            .next()
-            .await
-            .map_err(|e| DownloadError::Telegram(e.to_string()))?;
+        let update = stream.next().await.map_err(|e| {
+            tracing::error!(chat_id, bot = %label, error = %e, "listener: next update failed");
+            DownloadError::Telegram(e.to_string())
+        })?;
         let Update::NewMessage(message) = update else {
             continue;
         };
-        if message.peer_id().bare_id_unchecked() != chat_id {
+        let peer_id = message.peer_id().bare_id_unchecked();
+        if peer_id != chat_id {
+            tracing::debug!(
+                chat_id,
+                peer_id,
+                message_id = message.id(),
+                "listener: ignored update from other peer"
+            );
             continue;
         }
         let Some(media) = message.media() else {
+            tracing::debug!(message_id = message.id(), "listener: message has no media");
             continue;
         };
         let name = match &media {
             Media::Document(_) | Media::Photo(_) | Media::Sticker(_) => file_name(&media),
-            _ => continue,
+            _ => {
+                tracing::debug!(message_id = message.id(), "listener: unsupported media");
+                continue;
+            }
         };
-        let mut keys = vec![format!("message:{chat_id}:{}", message.id())];
-        if let Some(identity) = file_identity(&media) {
-            keys.push(format!("file:{identity}"));
-        }
+        tracing::info!(
+            chat_id,
+            bot = %label,
+            message_id = message.id(),
+            name = %name,
+            "listener: media detected"
+        );
+        let keys = vec![format!("message:{chat_id}:{}", message.id())];
         let mut store = seen.lock().await;
-        if !store.accept(&keys)? {
+        let accepted = match store.accept(&keys) {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                tracing::error!(
+                    chat_id,
+                    message_id = message.id(),
+                    error = %e,
+                    "listener: dedupe store failed"
+                );
+                return Err(e);
+            }
+        };
+        tracing::info!(
+            chat_id,
+            bot = %label,
+            message_id = message.id(),
+            accepted,
+            keys = ?keys,
+            "listener: dedupe decision"
+        );
+        if !accepted {
             continue;
         }
         drop(store);
         let link = format!("https://t.me/c/{chat_id}/{}", message.id());
+        tracing::info!(
+            chat_id,
+            bot = %label,
+            message_id = message.id(),
+            name = %name,
+            link = %link,
+            "listener: queued file"
+        );
         if tx.send(QueuedFile { link, name }).is_err() {
+            tracing::error!(chat_id, "listener: queue closed");
             return Err(DownloadError::Telegram("listener queue closed".into()));
         }
     }

@@ -4,15 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[[bin]]
-name = "tgdl"
-path = "src/main.rs"
+[lib]
+name = "tgdl_cli"
+path = "src/lib.rs"
 
 [dependencies]
 tgdl-core = { path = "../tgdl-core" }
 tokio = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-indicatif = { workspace = true }
 anyhow = { workspace = true }

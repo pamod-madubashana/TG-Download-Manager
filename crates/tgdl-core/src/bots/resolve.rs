@@ -1,11 +1,12 @@
 use crate::error::DownloadError;
 use grammers_client::Client;
 use grammers_client::media::Media;
-use grammers_session::types::PeerRef;
+use grammers_session::types::{PeerAuth, PeerRef};
 
 pub async fn resolve_file(
     client: &Client,
     link: &str,
+    access_hash: Option<i64>,
 ) -> Result<(PeerRef, i32, Media), DownloadError> {
     // Parse t.me link.
     let path = link
@@ -25,10 +26,21 @@ pub async fn resolve_file(
             .map_err(|_| DownloadError::Config("bad msg id".into()))?;
         let peer_id = grammers_session::types::PeerId::channel(chat_id)
             .ok_or_else(|| DownloadError::Config("bad channel id".into()))?;
-        let peer_ref = grammers_session::types::PeerRef {
-            id: peer_id,
-            auth: grammers_session::types::PeerAuth::default(),
+        let auth = match access_hash.filter(|hash| *hash != 0) {
+            Some(hash) => PeerAuth::from_hash(hash),
+            None => {
+                let peer = client
+                    .resolve_peer(peer_id.to_ambient_ref())
+                    .await
+                    .map_err(|e| DownloadError::Telegram(e.to_string()))?;
+                peer.to_ref()
+                    .await
+                    .map_err(|e| DownloadError::Telegram(e.to_string()))?
+                    .ok_or_else(|| DownloadError::Telegram("chat access hash unavailable".into()))?
+                    .auth
+            }
         };
+        let peer_ref = PeerRef { id: peer_id, auth };
         (peer_ref, msg_id)
     } else if segments.len() >= 2 {
         let username = segments[0];

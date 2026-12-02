@@ -22,6 +22,38 @@ pub struct BotPool {
     pub bots: Vec<BotHandle>,
 }
 
+#[derive(Clone)]
+pub struct SharedClients {
+    bots: Arc<Vec<(String, Client)>>,
+    _keepalive: Arc<BotPool>,
+}
+
+impl SharedClients {
+    pub fn from_pool(pool: Arc<BotPool>) -> Self {
+        let bots = pool
+            .bots
+            .iter()
+            .map(|bot| (bot.name.clone(), bot.client.clone()))
+            .collect();
+        Self {
+            bots: Arc::new(bots),
+            _keepalive: pool,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bots.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.bots.len()
+    }
+
+    pub fn bots(&self) -> &[(String, Client)] {
+        &self.bots
+    }
+}
+
 impl BotPool {
     pub async fn from_config(cfg: &Config) -> Result<Self, DownloadError> {
         std::fs::create_dir_all("sessions").map_err(DownloadError::Io)?;
@@ -51,8 +83,15 @@ impl BotPool {
                 updates,
                 ..
             } = SenderPool::with_configuration(Arc::clone(&session), cfg.telegram.api_id, params);
+            let bot_name = b.name.clone();
             let runner_handle = tokio::spawn(async move {
-                let _ = runner.run().await;
+                let inner = tokio::spawn(runner.run());
+                match inner.await {
+                    Ok(()) => tracing::warn!(name = %bot_name, "bot runner exited"),
+                    Err(e) => {
+                        tracing::error!(name = %bot_name, error = %e, "bot runner task failed")
+                    }
+                }
             });
             let client = Client::new(handle);
             if !client

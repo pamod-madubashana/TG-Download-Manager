@@ -4,7 +4,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $repo = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
-$bin = Join-Path $repo "target\debug\tgdl-ui.exe"
+$bin = Join-Path $repo "target\debug\tgdl.exe"
 $watchedExtensions = @(".rs", ".toml", ".lock", ".svg")
 $state = @{}
 $script:appProcess = $null
@@ -28,7 +28,7 @@ function Stop-App {
     if ($script:appProcess -and -not $script:appProcess.HasExited) {
         Stop-Process -Id $script:appProcess.Id -Force -ErrorAction SilentlyContinue
     }
-    Get-Process -Name "tgdl-ui" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process -Name "tgdl" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     $script:appProcess = $null
 }
 
@@ -37,15 +37,15 @@ function Start-App {
         throw "binary not found: $bin"
     }
     $script:appProcess = Start-Process -FilePath $bin -WorkingDirectory $repo -PassThru
-    Write-Host "started tgdl-ui pid $($script:appProcess.Id)"
+    Write-Host "started tgdl pid $($script:appProcess.Id)"
 }
 
 function Build-App {
     Stop-App
-    Write-Host "building tgdl-ui..."
+    Write-Host "building tgdl..."
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    & cargo build --manifest-path (Join-Path $repo "Cargo.toml") -p tgdl-ui 2>&1
+    & cargo build --manifest-path (Join-Path $repo "Cargo.toml") -p tgdl 2>&1
     $buildExitCode = $LASTEXITCODE
     $ErrorActionPreference = $previousPreference
     if ($buildExitCode -ne 0) {
@@ -86,5 +86,5 @@ try {
     }
 } finally {
     Stop-App
-    Write-Host "stopped tgdl-ui"
+    Write-Host "stopped tgdl"
 }
