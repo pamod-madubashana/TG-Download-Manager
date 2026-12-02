@@ -1375,10 +1375,11 @@ impl AppView {
             )
             .child(
                 div()
-                    .w(px(72.))
+                    .w(px(120.))
                     .flex_shrink_0()
                     .text_right()
                     .text_sm()
+                    .whitespace_nowrap()
                     .text_color(rgb(0xb7bdc9))
                     .child(size_text),
             )
