@@ -1,79 +1,161 @@
 use super::{Shared, retry};
+use crate::download::state::WorkerState;
+use crate::download::{ChunkPlanner, ChunkVerifier, Worker, WorkerPool};
 use crate::error::{DownloadError, FetchError};
-use crate::model::DownloadPlan;
+use crate::model::ChunkRange;
 use crate::source::ChunkSource;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+pub(super) struct CompletedChunk {
+    pub chunk_idx: usize,
+    pub worker_idx: usize,
+    pub worker_generation: u64,
+    pub assignment_generation: u64,
+    pub bytes: Bytes,
+    pub elapsed: Duration,
+}
+
 pub(super) async fn run(
-    source_idx: usize,
-    source: Arc<dyn ChunkSource>,
-    planner: Arc<DownloadPlan>,
     shared: Arc<Shared>,
-    tx: mpsc::Sender<(usize, usize, Bytes)>,
+    planner: Arc<ChunkPlanner>,
+    tx: mpsc::Sender<CompletedChunk>,
 ) {
     loop {
-        if shared.abort.load(std::sync::atomic::Ordering::SeqCst)
-            || shared.remaining.load(std::sync::atomic::Ordering::SeqCst) == 0
-        {
+        if !shared.wait_while_paused().await {
             break;
         }
-        wait_cooldown(&shared, source_idx).await;
-        let idx = match shared.queue.pop() {
-            Some(i) => i,
-            None => {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                continue;
-            }
+        if shared.is_cancelled() || shared.remaining.load(Ordering::SeqCst) == 0 {
+            break;
+        }
+        recycle_workers(&shared.workers);
+        let Some(worker) = shared.workers.pick() else {
+            sleep_or_cancel(Duration::from_millis(5), &shared).await;
+            continue;
         };
-        let chunk = planner.chunks[idx];
-        match source.fetch(chunk).await {
+        let worker_generation = worker.stats.begin();
+        let Some((chunk_idx, assignment_generation)) = shared.queue.claim(worker.id) else {
+            worker.stats.finish(0, Duration::ZERO);
+            sleep_or_cancel(Duration::from_millis(5), &shared).await;
+            continue;
+        };
+        let chunk = shared.plan.chunks[chunk_idx];
+        let started = Instant::now();
+        let fetched = fetch_chunk(
+            worker.source.as_ref(),
+            &planner,
+            chunk_idx,
+            chunk,
+            &shared.verifier,
+        )
+        .await;
+        let elapsed = started.elapsed();
+        match fetched {
             Ok(bytes) => {
-                if tx.send((source_idx, idx, bytes)).await.is_err() {
+                let completed = CompletedChunk {
+                    chunk_idx,
+                    worker_idx: worker.id,
+                    worker_generation,
+                    assignment_generation,
+                    bytes,
+                    elapsed,
+                };
+                if tx.send(completed).await.is_err() {
+                    worker.stats.finish(0, elapsed);
                     shared.set_error(DownloadError::Verify("writer closed".into()));
                     break;
                 }
             }
-            Err(FetchError::FloodWait(d)) => {
-                *shared.cooldowns[source_idx].lock().unwrap() = Some(Instant::now() + d);
-                if !shared.queue.retry(idx) {
-                    shared.set_error(DownloadError::Verify("max attempts".into()));
-                    break;
-                }
+            Err(FetchError::FloodWait(delay)) => {
+                worker.stats.record_error();
+                worker.stats.set_state(WorkerState::RateLimited);
+                worker.stats.set_flood_wait(delay);
+                retry_chunk(&shared, chunk_idx, assignment_generation, &worker, elapsed);
             }
-            Err(FetchError::FileRefExpired | FetchError::Transient(_)) => {
-                let attempt = shared.queue.attempts(idx);
-                if !shared.queue.retry(idx) {
-                    shared.set_error(DownloadError::Verify("max attempts".into()));
-                    break;
-                }
-                let delay = retry::backoff(attempt, shared.retry_base);
-                tokio::time::sleep(delay).await;
+            Err(error @ (FetchError::FileRefExpired | FetchError::Transient(_))) => {
+                let attempt = shared.queue.attempts(chunk_idx);
+                worker.stats.record_fetch_error(&error);
+                retry_chunk(&shared, chunk_idx, assignment_generation, &worker, elapsed);
+                sleep_or_cancel(retry::backoff(attempt, shared.retry_base), &shared).await;
             }
-            Err(FetchError::Fatal(e)) => {
-                shared.set_error(DownloadError::Source(FetchError::Fatal(e)));
+            Err(FetchError::Fatal(message)) => {
+                worker.stats.record_error();
+                worker.stats.set_state(WorkerState::Unavailable);
+                worker.stats.finish(0, elapsed);
+                shared.set_error(DownloadError::Source(FetchError::Fatal(message)));
                 break;
             }
         }
     }
 }
 
-async fn wait_cooldown(shared: &Shared, source_idx: usize) {
-    loop {
-        let until = *shared.cooldowns[source_idx].lock().unwrap();
-        match until {
-            Some(t) => {
-                let now = Instant::now();
-                if now < t {
-                    tokio::time::sleep(t - now).await;
-                } else {
-                    *shared.cooldowns[source_idx].lock().unwrap() = None;
-                    break;
-                }
-            }
-            None => break,
+fn recycle_workers(pool: &WorkerPool) {
+    for worker in &pool.workers {
+        let state = worker.stats.state();
+        if state == WorkerState::Reconnecting
+            || (state == WorkerState::RateLimited && worker.stats.flood_wait_remaining().is_zero())
+        {
+            worker.stats.set_state(WorkerState::Ready);
         }
+    }
+}
+
+fn retry_chunk(
+    shared: &Shared,
+    chunk_idx: usize,
+    generation: u64,
+    worker: &Worker,
+    elapsed: Duration,
+) {
+    worker.stats.finish(0, elapsed);
+    if !shared.queue.retry(chunk_idx, generation) {
+        shared.set_error(DownloadError::Verify("max attempts".into()));
+    }
+}
+
+async fn fetch_chunk(
+    source: &(dyn ChunkSource + Send + Sync),
+    planner: &ChunkPlanner,
+    chunk_idx: usize,
+    chunk: ChunkRange,
+    verifier: &ChunkVerifier,
+) -> Result<Bytes, FetchError> {
+    let parts = planner.request_parts(chunk_idx as u64, chunk);
+    let mut assembled = BytesMut::with_capacity(chunk.length as usize);
+    for part in parts {
+        let bytes = source
+            .fetch(ChunkRange {
+                offset: part.offset,
+                length: part.length,
+            })
+            .await?;
+        let part_verifier = ChunkVerifier::new(part.length);
+        let active = if verifier.expected_length == part.length {
+            verifier
+        } else {
+            &part_verifier
+        };
+        active
+            .verify(&bytes)
+            .map_err(|error| FetchError::Transient(error.to_string()))?;
+        assembled.extend_from_slice(&bytes);
+    }
+    Ok(assembled.freeze())
+}
+
+async fn sleep_or_cancel(delay: Duration, shared: &Shared) {
+    if delay.is_zero() {
+        return;
+    }
+    if let Some(token) = &shared.cancellation {
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = token.cancelled() => {}
+        }
+    } else {
+        tokio::time::sleep(delay).await;
     }
 }

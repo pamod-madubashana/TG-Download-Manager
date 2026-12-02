@@ -5,3 +5,6 @@ sessions/
 *.part
 *.progress
 .opencode/
+.tg/
+AGENTS.md
+config.tgdm

@@ -27,4 +27,12 @@ pub enum DownloadError {
     Telegram(String),
     #[error("cancelled")]
     Cancelled,
+    #[error("invalid state transition: {0}")]
+    State(String),
+    #[error("recovery: {0}")]
+    Recovery(String),
+    #[error("cdn: {0}")]
+    Cdn(String),
+    #[error("access: {0}")]
+    Access(String),
 }
