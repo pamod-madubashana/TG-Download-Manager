@@ -1389,9 +1389,8 @@ impl AppView {
             )
             .child(
                 div()
-                    .w(px(260.))
-                    .flex_shrink_0()
-                    .min_w_0()
+                    .flex_1()
+                    .min_w(px(180.))
                     .truncate()
                     .text_sm()
                     .text_color(rgb(0xeef0f5))
@@ -1399,7 +1398,7 @@ impl AppView {
             )
             .child(
                 div()
-                    .w(px(120.))
+                    .w(px(132.))
                     .flex_shrink_0()
                     .text_right()
                     .text_sm()
@@ -1419,16 +1418,17 @@ impl AppView {
             )
             .child(
                 div()
-                    .w(px(72.))
+                    .w(px(88.))
                     .flex_shrink_0()
+                    .text_right()
                     .text_sm()
                     .text_color(rgb(0xb7bdc9))
                     .child(speed_text),
             )
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(100.))
+                    .w(px(120.))
+                    .flex_shrink_0()
                     .text_right()
                     .text_sm()
                     .text_color(rgb(0xb7bdc9))
