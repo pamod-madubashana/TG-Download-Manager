@@ -45,15 +45,17 @@ pub struct TelegramSource {
 
 impl TelegramSource {
     pub async fn resolve(client: Client, link: &str) -> Result<Self, DownloadError> {
-        Self::resolve_with_request_size(client, link, MIB).await
+        Self::resolve_with_request_size(client, link, None, MIB).await
     }
 
     pub async fn resolve_with_request_size(
         client: Client,
         link: &str,
+        access_hash: Option<i64>,
         request_size: u64,
     ) -> Result<Self, DownloadError> {
-        let (peer, msg_id, media) = crate::bots::resolve::resolve_file(&client, link).await?;
+        let (peer, msg_id, media) =
+            crate::bots::resolve::resolve_file(&client, link, access_hash).await?;
         let size = media
             .size()
             .ok_or_else(|| DownloadError::Telegram("no size".into()))? as u64;

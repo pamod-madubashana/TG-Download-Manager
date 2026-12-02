@@ -69,16 +69,30 @@ pub(super) async fn run(
                     break;
                 }
             }
-            Err(FetchError::FloodWait(delay)) => {
+            Err(error @ FetchError::FloodWait(delay)) => {
                 worker.stats.record_error();
                 worker.stats.set_state(WorkerState::RateLimited);
                 worker.stats.set_flood_wait(delay);
-                retry_chunk(&shared, chunk_idx, assignment_generation, &worker, elapsed);
+                retry_chunk(
+                    &shared,
+                    chunk_idx,
+                    assignment_generation,
+                    &worker,
+                    elapsed,
+                    &error,
+                );
             }
             Err(error @ (FetchError::FileRefExpired | FetchError::Transient(_))) => {
                 let attempt = shared.queue.attempts(chunk_idx);
                 worker.stats.record_fetch_error(&error);
-                retry_chunk(&shared, chunk_idx, assignment_generation, &worker, elapsed);
+                retry_chunk(
+                    &shared,
+                    chunk_idx,
+                    assignment_generation,
+                    &worker,
+                    elapsed,
+                    &error,
+                );
                 sleep_or_cancel(retry::backoff(attempt, shared.retry_base), &shared).await;
             }
             Err(FetchError::Fatal(message)) => {
@@ -109,10 +123,27 @@ fn retry_chunk(
     generation: u64,
     worker: &Worker,
     elapsed: Duration,
+    error: &FetchError,
 ) {
     worker.stats.finish(0, elapsed);
+    let attempt = shared.queue.attempts(chunk_idx) + 1;
     if !shared.queue.retry(chunk_idx, generation) {
-        shared.set_error(DownloadError::Verify("max attempts".into()));
+        tracing::error!(
+            chunk_idx,
+            worker = worker.id,
+            attempt,
+            error = %error,
+            "scheduler: chunk retry limit reached"
+        );
+        shared.set_error(DownloadError::Verify(format!("max attempts: {error}")));
+    } else {
+        tracing::warn!(
+            chunk_idx,
+            worker = worker.id,
+            attempt,
+            error = %error,
+            "scheduler: retrying chunk"
+        );
     }
 }
 
@@ -138,9 +169,17 @@ async fn fetch_chunk(
         } else {
             &part_verifier
         };
-        active
-            .verify(&bytes)
-            .map_err(|error| FetchError::Transient(error.to_string()))?;
+        if let Err(error) = active.verify(&bytes) {
+            tracing::warn!(
+                chunk_idx,
+                offset = part.offset,
+                expected = part.length,
+                actual = bytes.len(),
+                error = %error,
+                "scheduler: part verification failed"
+            );
+            return Err(FetchError::Transient(error.to_string()));
+        }
         assembled.extend_from_slice(&bytes);
     }
     Ok(assembled.freeze())

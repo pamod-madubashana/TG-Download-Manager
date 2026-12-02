@@ -139,7 +139,7 @@ impl Config {
     }
 
     pub fn request_size_bytes(&self) -> u64 {
-        self.download.request_size_kib * 1024
+        (self.download.request_size_kib * 1024).clamp(1024, 512 * 1024)
     }
 }
 
