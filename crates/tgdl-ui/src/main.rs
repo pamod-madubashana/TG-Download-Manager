@@ -129,6 +129,8 @@ fn runtime() -> tokio::runtime::Handle {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
+    Queued,
+    Resolving,
     Downloading,
     Paused,
     Completed,
@@ -171,7 +173,7 @@ impl DownloadRow {
             size: 0,
             downloaded: 0,
             speed: 0.0,
-            status: Status::Downloading,
+            status: Status::Queued,
             per_source: Vec::new(),
             last_bytes: 0,
             last_at: now,
@@ -356,6 +358,12 @@ impl AppView {
             if let Some(row) = view.downloads.iter_mut().find(|r| r.id == id) {
                 row.size = size;
                 row.per_source = vec![0; bots.len()];
+                if matches!(row.status, Status::Queued | Status::Resolving) {
+                    row.status = Status::Downloading;
+                    row.last_at = Instant::now();
+                    row.speed_samples.clear();
+                    row.speed_samples.push_back((row.last_at, row.downloaded));
+                }
             }
             cx.notify();
         });
@@ -547,6 +555,9 @@ impl AppView {
             cx.notify();
             return;
         };
+        if let Some(row) = self.downloads.iter_mut().find(|r| r.id == id) {
+            row.status = Status::Resolving;
+        }
         self.status = "Resolving file...".into();
         let cfg = (*self.config).clone();
         let tx = self.event_tx.clone();
@@ -1227,6 +1238,7 @@ impl AppView {
             Status::Failed => rgb(0xe5484d),
             Status::Paused => rgb(0xf0b429),
             Status::Downloading => rgb(0x5aa9e6),
+            Status::Queued | Status::Resolving => rgb(0x8b93a6),
         };
         let size_text = if row.size > 0 {
             format!(
@@ -1267,13 +1279,33 @@ impl AppView {
             };
         let status_or_progress: gpui_kit::AnyElement = if row.status == Status::Completed {
             div()
-                .w(px(200.))
+                .w(px(210.))
                 .flex_shrink_0()
                 .text_sm()
                 .text_color(status_color)
                 .child("Complete")
                 .into_any_element()
-        } else if matches!(row.status, Status::Downloading | Status::Paused) {
+        } else if row.status == Status::Failed {
+            div()
+                .w(px(210.))
+                .flex_shrink_0()
+                .text_sm()
+                .text_color(status_color)
+                .child("Failed")
+                .into_any_element()
+        } else if matches!(row.status, Status::Queued | Status::Resolving) {
+            div()
+                .w(px(210.))
+                .flex_shrink_0()
+                .text_sm()
+                .text_color(rgb(0x8b93a6))
+                .child(if row.status == Status::Queued {
+                    "Queued"
+                } else {
+                    "Resolving..."
+                })
+                .into_any_element()
+        } else {
             let bar_fill =
                 (150.0 * progress_pct / 100.0).max(if progress_pct > 0.0 { 2.0 } else { 0.0 });
             h_flex()
@@ -1304,14 +1336,6 @@ impl AppView {
                         .text_color(rgb(0x8b93a6))
                         .child(progress_label),
                 )
-                .into_any_element()
-        } else {
-            div()
-                .w(px(200.))
-                .flex_shrink_0()
-                .text_sm()
-                .text_color(status_color)
-                .child("Failed")
                 .into_any_element()
         };
 

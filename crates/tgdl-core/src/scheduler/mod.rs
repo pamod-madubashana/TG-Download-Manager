@@ -314,9 +314,7 @@ impl Scheduler {
                 if writer_shared.error.lock().unwrap().is_some() {
                     break;
                 }
-                writer_shared
-                    .progress
-                    .add_for(result.worker_idx, result.bytes.len() as u64);
+                // bytes already counted during fetch for realtime progress
                 if let Some(progress_tx) = &writer_shared.progress_tx {
                     let per_source = (0..writer_shared.progress.source_count())
                         .map(|source| writer_shared.progress.source_bytes(source))

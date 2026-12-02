@@ -29,6 +29,23 @@ impl Progress {
         self.add(n);
     }
 
+    pub fn sub(&self, n: u64) {
+        let _ = self
+            .downloaded
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(n))
+            });
+    }
+
+    pub fn sub_for(&self, source: usize, n: u64) {
+        if let Some(counter) = self.per_source.get(source) {
+            let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(n))
+            });
+        }
+        self.sub(n);
+    }
+
     pub fn downloaded(&self) -> u64 {
         self.downloaded.load(Ordering::Relaxed)
     }
