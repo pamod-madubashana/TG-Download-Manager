@@ -25,20 +25,24 @@ pub struct DownloadConfig {
     pub slots_per_bot: usize,
     pub max_attempts_per_chunk: u32,
     pub output_dir: String,
+    #[serde(default = "default_request_size_kib")]
+    pub request_size_kib: u64,
+    #[serde(default = "default_max_global_concurrency")]
+    pub max_global_concurrency: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BotConfig {
     pub name: String,
-    pub username: String,
     pub token: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatConfig {
-    pub title: String,
     pub chat_id: Option<i64>,
     pub access_hash: Option<i64>,
+    #[serde(default)]
+    pub title: Option<String>,
     pub listen: bool,
 }
 
@@ -58,22 +62,23 @@ impl Default for Config {
                 api_hash: String::new(),
             },
             download: DownloadConfig {
-                chunk_size_kib: 512,
-                slots_per_bot: 3,
+                chunk_size_kib: 8192,
+                slots_per_bot: 2,
                 max_attempts_per_chunk: 6,
                 output_dir: "./downloads".into(),
+                request_size_kib: 1024,
+                max_global_concurrency: 12,
             },
             bots: (1..=3)
                 .map(|i| BotConfig {
                     name: format!("bot{i}"),
-                    username: String::new(),
                     token: String::new(),
                 })
                 .collect(),
             chat: ChatConfig {
-                title: "TG Downloads".into(),
                 chat_id: None,
                 access_hash: None,
+                title: None,
                 listen: true,
             },
         }
@@ -132,6 +137,18 @@ impl Config {
     pub fn chunk_size_bytes(&self) -> u64 {
         self.download.chunk_size_kib * 1024
     }
+
+    pub fn request_size_bytes(&self) -> u64 {
+        self.download.request_size_kib * 1024
+    }
+}
+
+fn default_request_size_kib() -> u64 {
+    1024
+}
+
+fn default_max_global_concurrency() -> usize {
+    12
 }
 
 fn device_key() -> Result<Key<Aes256Gcm>, DownloadError> {

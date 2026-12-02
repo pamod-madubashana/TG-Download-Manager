@@ -2,18 +2,21 @@ pub mod queue;
 pub mod retry;
 pub mod worker;
 
+use crate::download::planner::ChunkPlanner;
+use crate::download::state::{ChunkState, DownloadState};
+use crate::download::storage::ChunkStore;
+use crate::download::{ChunkVerifier, RecoveryState, WorkerPool};
 use crate::error::DownloadError;
 use crate::model::DownloadPlan;
 use crate::progress::Progress;
 use crate::source::ChunkSource;
 use crate::storage::journal::Journal;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use tokio::fs;
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug)]
 pub struct ProgressUpdate {
@@ -27,6 +30,11 @@ pub struct SchedulerOptions {
     pub max_attempts: u32,
     pub retry_base: Duration,
     pub progress_tx: Option<mpsc::UnboundedSender<ProgressUpdate>>,
+    pub max_global_concurrency: usize,
+    pub cancellation: Option<CancellationToken>,
+    pub pause: Option<watch::Receiver<bool>>,
+    pub recovery_path: Option<PathBuf>,
+    pub expected_sha256: Option<String>,
 }
 
 impl Default for SchedulerOptions {
@@ -36,6 +44,11 @@ impl Default for SchedulerOptions {
             max_attempts: 6,
             retry_base: Duration::from_millis(50),
             progress_tx: None,
+            max_global_concurrency: 12,
+            cancellation: None,
+            pause: None,
+            recovery_path: None,
+            expected_sha256: None,
         }
     }
 }
@@ -44,20 +57,88 @@ pub(super) struct Shared {
     pub queue: queue::ChunkQueue,
     pub journal: Mutex<Journal>,
     pub progress: Arc<Progress>,
+    pub plan: Arc<DownloadPlan>,
+    pub recovery: Option<Mutex<RecoveryState>>,
+    pub recovery_path: Option<PathBuf>,
     pub abort: AtomicBool,
     pub error: Mutex<Option<DownloadError>>,
     pub remaining: AtomicUsize,
-    pub cooldowns: Vec<Mutex<Option<Instant>>>,
     pub retry_base: Duration,
     pub progress_tx: Option<mpsc::UnboundedSender<ProgressUpdate>>,
+    pub workers: Arc<WorkerPool>,
+    pub cancellation: Option<CancellationToken>,
+    pub pause: Option<watch::Receiver<bool>>,
+    pub verifier: ChunkVerifier,
 }
 
 impl Shared {
-    pub fn set_error(&self, err: DownloadError) {
-        if self.error.lock().unwrap().is_none() {
-            *self.error.lock().unwrap() = Some(err);
+    pub(super) fn set_error(&self, err: DownloadError) {
+        let mut guard = self.error.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(err);
         }
+        drop(guard);
         self.abort.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.abort.load(Ordering::SeqCst)
+            || self
+                .cancellation
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+    }
+
+    pub(super) async fn wait_while_paused(&self) -> bool {
+        let Some(pause) = &self.pause else {
+            return true;
+        };
+        let mut pause = pause.clone();
+        loop {
+            if self.is_cancelled() {
+                return false;
+            }
+            if !*pause.borrow() {
+                return true;
+            }
+            if let Some(token) = &self.cancellation {
+                tokio::select! {
+                    _ = token.cancelled() => return false,
+                    _ = pause.changed() => {}
+                }
+            } else if pause.changed().await.is_err() {
+                return true;
+            }
+        }
+    }
+
+    pub(super) fn commit_recovery(&self, chunk_idx: usize) {
+        let Some(recovery) = &self.recovery else {
+            return;
+        };
+        let mut state = recovery.lock().unwrap();
+        if let Some(chunk_state) = state.chunk_states.get_mut(chunk_idx) {
+            if *chunk_state == ChunkState::Pending {
+                *chunk_state = ChunkState::Assigned;
+            }
+            if *chunk_state == ChunkState::Assigned {
+                *chunk_state = ChunkState::Downloading;
+            }
+            if *chunk_state == ChunkState::Downloading {
+                *chunk_state = ChunkState::Verifying;
+            }
+            if *chunk_state == ChunkState::Verifying {
+                *chunk_state = ChunkState::Completed;
+            }
+        }
+        if state.completed_chunks() == state.chunk_states.len() {
+            state.state = DownloadState::Completed;
+        }
+        if let Some(path) = &self.recovery_path
+            && let Err(error) = state.save(path)
+        {
+            self.set_error(error);
+        }
     }
 }
 
@@ -76,8 +157,9 @@ impl Scheduler {
         plan: &DownloadPlan,
         part_path: &Path,
     ) -> Result<DownloadStats, DownloadError> {
+        let source: Arc<dyn ChunkSource> = Arc::new(source);
         Self::run(
-            vec![Arc::new(source)],
+            vec![source],
             plan,
             part_path,
             None,
@@ -97,36 +179,20 @@ impl Scheduler {
             return Err(DownloadError::Verify("no sources".into()));
         }
         if let Some(parent) = part_path.parent() {
-            fs::create_dir_all(parent).await?;
+            tokio::fs::create_dir_all(parent).await?;
         }
 
         let progress_path = progress_path
-            .map(|p| p.to_path_buf())
+            .map(|path| path.to_path_buf())
             .unwrap_or_else(|| part_path.with_extension("progress"));
         let journal = match Journal::open(&progress_path)? {
-            Some(j) if j.matches(&plan.meta) => j,
+            Some(journal) if journal.matches(&plan.meta) => journal,
             _ => Journal::create(&progress_path, &plan.meta)?,
         };
-
-        let mut pending = Vec::new();
-        for idx in 0..plan.chunks.len() {
-            if journal.is_done(idx as u64) {
-                continue;
-            }
-            pending.push(idx);
-        }
-
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(part_path)
-            .await?;
-        file.set_len(plan.meta.size).await?;
-        drop(file);
-
-        let remaining = AtomicUsize::new(pending.len());
-        if remaining.load(Ordering::SeqCst) == 0 {
+        let pending: Vec<usize> = (0..plan.chunks.len())
+            .filter(|&idx| !journal.is_done(idx as u64))
+            .collect();
+        if pending.is_empty() {
             return Ok(DownloadStats {
                 per_source_bytes: vec![0; sources.len()],
                 elapsed: Duration::ZERO,
@@ -134,97 +200,162 @@ impl Scheduler {
             });
         }
 
+        let recovery = options
+            .recovery_path
+            .as_ref()
+            .map(|path| match RecoveryState::load(path) {
+                Ok(Some(state))
+                    if state.matches(
+                        &plan.meta.unique_id,
+                        plan.meta.size,
+                        plan.meta.chunk_size,
+                    ) =>
+                {
+                    state
+                }
+                _ => RecoveryState::new(
+                    plan.meta.unique_id.clone(),
+                    plan.meta.size,
+                    plan.meta.chunk_size,
+                    (0..sources.len())
+                        .map(|id| format!("worker-{id}"))
+                        .collect(),
+                ),
+            });
+        let store = Arc::new(ChunkStore::open(part_path, plan.meta.size).await?);
+        let planner = Arc::new(ChunkPlanner::new(
+            plan.meta.chunk_size,
+            plan.meta.chunk_size,
+        ));
         let shared = Arc::new(Shared {
-            queue: queue::ChunkQueue::new(pending, plan.chunks.len(), options.max_attempts),
+            queue: queue::ChunkQueue::new(
+                pending.iter().copied(),
+                plan.chunks.len(),
+                options.max_attempts,
+            ),
             journal: Mutex::new(journal),
             progress: Arc::new(Progress::new(plan.meta.size, sources.len())),
+            plan: Arc::new(plan.clone()),
+            recovery: recovery.map(Mutex::new),
+            recovery_path: options.recovery_path.clone(),
             abort: AtomicBool::new(false),
             error: Mutex::new(None),
-            remaining,
-            cooldowns: (0..sources.len()).map(|_| Mutex::new(None)).collect(),
+            remaining: AtomicUsize::new(pending.len()),
             retry_base: options.retry_base,
             progress_tx: options.progress_tx.clone(),
+            workers: Arc::new(WorkerPool::from_sources(sources.clone())),
+            cancellation: options.cancellation.clone(),
+            pause: options.pause.clone(),
+            verifier: ChunkVerifier::new(plan.meta.chunk_size),
         });
 
-        let (tx, mut rx) = mpsc::channel::<(usize, usize, bytes::Bytes)>(
-            sources.len() * options.slots_per_bot * 2,
-        );
-        let planner = Arc::new(plan.clone());
+        let total_slots = sources.len().saturating_mul(options.slots_per_bot).max(1);
+        let worker_count = total_slots.min(options.max_global_concurrency.max(1));
+        let capacity = options.max_global_concurrency.saturating_mul(2).max(1);
+        let (tx, mut rx) = mpsc::channel::<worker::CompletedChunk>(capacity);
 
         let writer_shared = Arc::clone(&shared);
-        let writer_planner = Arc::clone(&planner);
-        let part = part_path.to_path_buf();
+        let writer_plan = Arc::clone(&shared.plan);
+        let writer_store = Arc::clone(&store);
         let writer = tokio::spawn(async move {
-            let mut file = match fs::OpenOptions::new().write(true).open(&part).await {
-                Ok(f) => f,
-                Err(e) => {
-                    writer_shared.set_error(DownloadError::Io(e));
-                    return;
+            while let Some(result) = rx.recv().await {
+                let _worker_generation = result.worker_generation;
+                if writer_shared.is_cancelled() {
+                    break;
                 }
-            };
-            while let Some((source_idx, idx, bytes)) = rx.recv().await {
-                if writer_shared.abort.load(Ordering::SeqCst) {
+                let worker = Arc::clone(&writer_shared.workers.workers[result.worker_idx]);
+                let chunk = writer_plan.chunks[result.chunk_idx];
+                if !writer_shared
+                    .queue
+                    .complete(result.chunk_idx, result.assignment_generation)
+                {
+                    worker.stats.finish(0, result.elapsed);
                     continue;
                 }
-                let chunk = writer_planner.chunks[idx];
-                if let Err(e) = file.seek(std::io::SeekFrom::Start(chunk.offset)).await {
-                    writer_shared.set_error(DownloadError::Io(e));
-                    continue;
+                if let Err(error) = writer_store.write_at(chunk.offset, &result.bytes).await {
+                    worker.stats.finish(0, result.elapsed);
+                    writer_shared.set_error(error);
+                    break;
                 }
-                if let Err(e) = file.write_all(&bytes).await {
-                    writer_shared.set_error(DownloadError::Io(e));
-                    continue;
+                if let Err(error) = writer_shared
+                    .journal
+                    .lock()
+                    .unwrap()
+                    .mark(result.chunk_idx as u64)
+                {
+                    worker.stats.finish(0, result.elapsed);
+                    writer_shared.set_error(DownloadError::Io(error));
+                    break;
                 }
-                if let Err(e) = writer_shared.journal.lock().unwrap().mark(idx as u64) {
-                    writer_shared.set_error(DownloadError::Io(e));
-                    continue;
+                writer_shared.commit_recovery(result.chunk_idx);
+                if writer_shared.error.lock().unwrap().is_some() {
+                    break;
                 }
                 writer_shared
                     .progress
-                    .add_for(source_idx, bytes.len() as u64);
-                if let Some(tx) = &writer_shared.progress_tx {
+                    .add_for(result.worker_idx, result.bytes.len() as u64);
+                if let Some(progress_tx) = &writer_shared.progress_tx {
                     let per_source = (0..writer_shared.progress.source_count())
-                        .map(|i| writer_shared.progress.source_bytes(i))
+                        .map(|source| writer_shared.progress.source_bytes(source))
                         .collect();
-                    let _ = tx.send(ProgressUpdate {
+                    let _ = progress_tx.send(ProgressUpdate {
                         downloaded: writer_shared.progress.downloaded(),
-                        total: writer_planner.meta.size,
+                        total: writer_plan.meta.size,
                         per_source,
                     });
                 }
+                worker
+                    .stats
+                    .finish(result.bytes.len() as u64, result.elapsed);
                 writer_shared.remaining.fetch_sub(1, Ordering::SeqCst);
             }
-            let _ = file.flush().await;
+            let _ = writer_store.sync_all().await;
         });
 
-        let mut workers = Vec::new();
-        for (source_idx, source) in sources.iter().enumerate() {
-            for _ in 0..options.slots_per_bot {
-                let tx = tx.clone();
-                let shared = Arc::clone(&shared);
-                let planner = Arc::clone(&planner);
-                let source = Arc::clone(source);
-                workers.push(tokio::spawn(worker::run(
-                    source_idx, source, planner, shared, tx,
-                )));
-            }
+        let mut workers = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            workers.push(tokio::spawn(worker::run(
+                Arc::clone(&shared),
+                Arc::clone(&planner),
+                tx.clone(),
+            )));
         }
         drop(tx);
 
-        for w in workers {
-            let _ = w.await;
+        for worker in workers {
+            let _ = worker.await;
         }
         let _ = writer.await;
 
-        if let Some(err) = shared.error.lock().unwrap().take() {
-            return Err(err);
+        if options
+            .cancellation
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+        {
+            return Err(DownloadError::Cancelled);
+        }
+        if let Some(error) = shared.error.lock().unwrap().take() {
+            return Err(error);
         }
         if shared.remaining.load(Ordering::SeqCst) > 0 {
             return Err(DownloadError::Verify("download incomplete".into()));
         }
+        if let Some(expected) = &options.expected_sha256 {
+            let path = part_path.to_path_buf();
+            let expected = expected.clone();
+            let actual = tokio::task::spawn_blocking(move || crate::verify::sha256_file(&path))
+                .await
+                .map_err(|error| DownloadError::Verify(format!("verify task failed: {error}")))??;
+            if !actual.eq_ignore_ascii_case(expected.trim()) {
+                return Err(DownloadError::Verify(format!(
+                    "sha256 mismatch: {actual} vs {expected}"
+                )));
+            }
+        }
+
         let elapsed = shared.progress.elapsed();
         let per_source_bytes = (0..sources.len())
-            .map(|i| shared.progress.source_bytes(i))
+            .map(|source| shared.progress.source_bytes(source))
             .collect();
         Ok(DownloadStats {
             per_source_bytes,

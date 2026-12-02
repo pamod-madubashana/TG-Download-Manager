@@ -1,0 +1,20 @@
+pub mod assembler;
+pub mod manager;
+pub mod metadata;
+pub mod planner;
+pub mod progress;
+pub mod recovery;
+pub mod state;
+pub mod storage;
+pub mod verifier;
+pub mod worker;
+
+pub use assembler::{AssemblyOptions, assemble};
+pub use manager::{DownloadManager, ManagerOptions};
+pub use metadata::{MediaMetadata, MetadataProbe, verify_access};
+pub use planner::{ChunkPlanner, MAX_REQUEST, MIB, MIN_REQUEST, RequestPart};
+pub use progress::{ProgressSnapshot, ProgressTracker};
+pub use recovery::RecoveryState;
+pub use state::{ChunkState, DownloadState, WorkerState};
+pub use verifier::{ChunkVerifier, verify_cdn_hash};
+pub use worker::{Worker, WorkerPool, WorkerSnapshot, WorkerStats};

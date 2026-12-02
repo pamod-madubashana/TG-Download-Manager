@@ -1,14 +1,17 @@
 use crate::config::Config;
 use crate::error::DownloadError;
 use grammers_client::Client;
-use grammers_client::sender::SenderPool;
+use grammers_client::sender::{AutoSleep, ConnectionParams, SenderPool};
 use grammers_session::storages::SqliteSession;
 use grammers_session::updates::UpdatesLike;
+use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc::Receiver;
 
 pub struct BotHandle {
     pub name: String,
+    pub username: String,
     pub client: Client,
     pub _session: Arc<SqliteSession>,
     pub _runner: tokio::task::JoinHandle<()>,
@@ -34,12 +37,20 @@ impl BotPool {
                     .await
                     .map_err(|e| DownloadError::Telegram(e.to_string()))?,
             );
+            let params = ConnectionParams {
+                retry_policy: Box::new(AutoSleep {
+                    tries: NonZeroU32::new(12).expect("non-zero retry count"),
+                    threshold: Duration::from_secs(60),
+                    io_errors_as_flood_of: Some(Duration::from_millis(200)),
+                }),
+                ..Default::default()
+            };
             let SenderPool {
                 runner,
                 handle,
                 updates,
                 ..
-            } = SenderPool::new(Arc::clone(&session), cfg.telegram.api_id);
+            } = SenderPool::with_configuration(Arc::clone(&session), cfg.telegram.api_id, params);
             let runner_handle = tokio::spawn(async move {
                 let _ = runner.run().await;
             });
@@ -54,8 +65,16 @@ impl BotPool {
                     .await
                     .map_err(|e| DownloadError::Telegram(e.to_string()))?;
             }
+            let username = client
+                .get_me()
+                .await
+                .map_err(|e| DownloadError::Telegram(e.to_string()))?
+                .username()
+                .unwrap_or_default()
+                .to_string();
             bots.push(BotHandle {
                 name: b.name.clone(),
+                username,
                 client,
                 _session: session,
                 _runner: runner_handle,

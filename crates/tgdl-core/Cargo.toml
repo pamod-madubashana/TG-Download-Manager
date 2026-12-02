@@ -22,6 +22,9 @@ aes-gcm = { workspace = true }
 grammers-client = { workspace = true, optional = true }
 grammers-session = { workspace = true, optional = true }
 grammers-tl-types = { workspace = true, optional = true }
+tokio-util = { workspace = true }
+aes = { workspace = true }
+ctr = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winreg = { workspace = true }
