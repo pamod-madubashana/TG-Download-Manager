@@ -1,7 +1,6 @@
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::{
@@ -12,7 +11,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Instant;
-use tgdl_core::bots::{QueuedFile, add_bots, chat_title, ensure_chat, listener};
+use tgdl_core::bots::{QueuedFile, SharedClients, add_bots, chat_title, ensure_chat, listener};
 use tgdl_core::download::{DownloadManager, DownloadState, ManagerOptions, verify_access};
 use tgdl_core::source::ChunkSource;
 use tgdl_core::source::telegram::TelegramSource;
@@ -22,6 +21,8 @@ use tgdl_core::{
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 const CHEVRON_DOWN_SVG: &[u8] = include_bytes!("../assets/icons/chevron-down.svg");
+const FOLDER_SVG: &[u8] = include_bytes!("../assets/icons/folder.svg");
+const MORE_VERTICAL_SVG: &[u8] = include_bytes!("../assets/icons/more-vertical.svg");
 const PAPER_PLANE_SVG: &[u8] = include_bytes!("../assets/icons/paper-plane.svg");
 const SETTINGS_SVG: &[u8] = include_bytes!("../assets/icons/settings.svg");
 const WINDOW_MINIMIZE_SVG: &[u8] = include_bytes!("../assets/icons/window-minimize.svg");
@@ -37,6 +38,33 @@ unsafe extern "system" {
         pv_attribute: *const std::ffi::c_void,
         cb_attribute: u32,
     ) -> i32;
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct WinSystemTime {
+    w_year: u16,
+    w_month: u16,
+    w_day_of_week: u16,
+    w_day: u16,
+    w_hour: u16,
+    w_minute: u16,
+    w_second: u16,
+    w_milliseconds: u16,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetLocalTime(lp_system_time: *mut WinSystemTime);
+}
+
+fn added_at_label() -> String {
+    let mut now = WinSystemTime::default();
+    unsafe { GetLocalTime(&mut now) }
+    let hour = now.w_hour % 12;
+    let hour = if hour == 0 { 12 } else { hour };
+    let meridiem = if now.w_hour < 12 { "AM" } else { "PM" };
+    format!("Today {}:{:02} {}", hour, now.w_minute, meridiem)
 }
 
 static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
@@ -101,6 +129,7 @@ enum Status {
 struct DownloadRow {
     id: usize,
     name: SharedString,
+    #[allow(dead_code)]
     url: SharedString,
     size: u64,
     downloaded: u64,
@@ -109,6 +138,7 @@ struct DownloadRow {
     per_source: Vec<u64>,
     last_bytes: u64,
     last_at: Instant,
+    added_at: SharedString,
     path: SharedString,
 }
 
@@ -131,15 +161,8 @@ impl DownloadRow {
             per_source: Vec::new(),
             last_bytes: 0,
             last_at: Instant::now(),
+            added_at: added_at_label().into(),
             path: "".into(),
-        }
-    }
-
-    fn progress(&self) -> f32 {
-        if self.size == 0 {
-            0.0
-        } else {
-            (self.downloaded as f32 / self.size as f32) * 100.0
         }
     }
 }
@@ -152,6 +175,8 @@ enum UiEvent {
     Queued(QueuedFile),
     ChatReady(i64, i64),
     ChatTitle(String),
+    BotUsernames(Vec<String>),
+    BotsReady(SharedClients),
     Notice(String),
 }
 
@@ -171,6 +196,8 @@ struct AppView {
     show_settings: bool,
     listener_started: bool,
     status: SharedString,
+    bot_usernames: Vec<String>,
+    shared_clients: Option<SharedClients>,
     config: Arc<Config>,
     next_id: usize,
     event_tx: UnboundedSender<UiEvent>,
@@ -254,7 +281,7 @@ impl AppView {
             })
             .collect();
         let (event_tx, rx) = mpsc::unbounded_channel::<UiEvent>();
-        let view = Self {
+        let mut view = Self {
             output_input,
             search_input,
             api_id_input,
@@ -270,10 +297,13 @@ impl AppView {
             show_settings: false,
             listener_started: false,
             status: initial_status.into(),
+            bot_usernames: Vec::new(),
+            shared_clients: None,
             config,
             next_id: 1,
             event_tx,
         };
+        view.spawn_listener();
         (view, rx)
     }
 
@@ -368,6 +398,21 @@ impl AppView {
         });
     }
 
+    fn apply_bot_usernames(cx: &mut App, usernames: Vec<String>) {
+        AppViews::update(cx, |view, cx| {
+            view.bot_usernames = usernames;
+            cx.notify();
+        });
+    }
+
+    fn apply_bots_ready(cx: &mut App, clients: SharedClients) {
+        tracing::info!(bots = clients.len(), "ui: shared clients ready");
+        AppViews::update(cx, |view, cx| {
+            view.shared_clients = Some(clients);
+            cx.notify();
+        });
+    }
+
     fn apply_notice(cx: &mut App, message: String) {
         AppViews::update(cx, |view, cx| {
             view.status = message.into();
@@ -388,11 +433,19 @@ impl AppView {
             cx.notify();
             return;
         }
+        let Some(shared) = self.shared_clients.clone() else {
+            self.status = "Bots not ready yet".into();
+            if let Some(row) = self.downloads.iter_mut().find(|r| r.id == id) {
+                row.status = Status::Failed;
+            }
+            cx.notify();
+            return;
+        };
         self.status = "Resolving file...".into();
         let cfg = (*self.config).clone();
         let tx = self.event_tx.clone();
         runtime().spawn(async move {
-            match run_download(cfg, link, out, id, tx.clone()).await {
+            match run_download(cfg, shared, link, out, id, tx.clone()).await {
                 Ok(path) => {
                     let _ = tx.send(UiEvent::Done(id, path));
                 }
@@ -434,12 +487,30 @@ impl AppView {
             let mut pool = match BotPool::from_config(&cfg).await {
                 Ok(pool) => pool,
                 Err(e) => {
+                    tracing::error!(error = %e, "ui: listener sign-in failed");
                     let _ = tx.send(UiEvent::Notice(format!("listener sign-in: {e}")));
                     return;
                 }
             };
             let clients: Vec<_> = pool.bots.iter().map(|bot| bot.client.clone()).collect();
+            let labels: Vec<String> = pool
+                .bots
+                .iter()
+                .map(|bot| format!("{} (@{})", bot.name, bot.username))
+                .collect();
+            let usernames: Vec<_> = pool
+                .bots
+                .iter()
+                .map(|bot| bot.username.clone())
+                .filter(|name| !name.is_empty())
+                .collect();
+            for bot in &pool.bots {
+                tracing::info!(name = %bot.name, username = %bot.username, "ui: bot signed in");
+            }
+            tracing::info!(chat_id, bots = clients.len(), usernames = ?usernames, "ui: listener bots ready");
+            let _ = tx.send(UiEvent::BotUsernames(usernames.clone()));
             if clients.is_empty() {
+                tracing::error!("ui: no bots configured for listener");
                 let _ = tx.send(UiEvent::Notice("no bots configured".into()));
                 return;
             }
@@ -447,23 +518,35 @@ impl AppView {
                 .filter_map(|index| pool.take_updates(index))
                 .collect();
             if updates.len() != clients.len() {
+                tracing::error!(peers = clients.len(), streams = updates.len(), "ui: listener update streams unavailable");
                 let _ = tx.send(UiEvent::Notice("listener updates unavailable".into()));
                 return;
             }
-            if let Ok(title) = chat_title(&clients[0], chat_id).await {
-                let _ = tx.send(UiEvent::ChatTitle(title));
+            let shared = SharedClients::from_pool(Arc::new(pool));
+            let _ = tx.send(UiEvent::BotsReady(shared));
+            match chat_title(&clients[0], chat_id).await {
+                Ok(title) => {
+                    tracing::info!(title = %title, "ui: chat title resolved");
+                    let _ = tx.send(UiEvent::ChatTitle(title));
+                }
+                Err(e) => tracing::warn!(error = %e, "ui: chat title lookup failed"),
             }
             let (file_tx, mut file_rx) = mpsc::unbounded_channel::<QueuedFile>();
             let forward = tx.clone();
             tokio::spawn(async move {
                 while let Some(file) = file_rx.recv().await {
-                    let _ = forward.send(UiEvent::Queued(file));
+                    tracing::info!(name = %file.name, link = %file.link, "ui: listener file forwarded");
+                    if forward.send(UiEvent::Queued(file)).is_err() {
+                        tracing::error!("ui: listener event channel closed");
+                        break;
+                    }
                 }
             });
-            if let Err(e) = listener::listen(clients, updates, chat_id, file_tx).await {
+            if let Err(e) = listener::listen(clients, updates, labels, chat_id, file_tx).await {
+                tracing::error!(error = %e, "ui: listener exited");
                 let _ = tx.send(UiEvent::Notice(format!("listener: {e}")));
             }
-            drop(pool);
+            tracing::info!("ui: listener task ended");
         });
     }
 
@@ -541,11 +624,6 @@ impl AppView {
         });
         cx.notify();
     }
-
-    fn remove_selected(&mut self, id: usize, cx: &mut Context<Self>) {
-        self.downloads.retain(|r| r.id != id);
-        cx.notify();
-    }
 }
 
 struct AppViews(Entity<AppView>);
@@ -561,6 +639,7 @@ impl AppViews {
 
 async fn run_download(
     config: Config,
+    shared: SharedClients,
     link: String,
     out: String,
     id: usize,
@@ -576,20 +655,18 @@ async fn run_download(
     manager
         .transition(DownloadState::Probing)
         .map_err(|e| e.to_string())?;
-    let pool = BotPool::from_config(&config)
-        .await
-        .map_err(|e| format!("sign in: {e}"))?;
     let mut sources: Vec<Arc<dyn ChunkSource>> = Vec::new();
     let mut meta: Option<FileMeta> = None;
     let mut filename = String::from("download.bin");
-    for bot in &pool.bots {
+    for (name, client) in shared.bots() {
         let source = TelegramSource::resolve_with_request_size(
-            bot.client.clone(),
+            client.clone(),
             &link,
+            config.chat.access_hash,
             config.request_size_bytes(),
         )
         .await
-        .map_err(|e| format!("resolve: {e}"))?;
+        .map_err(|e| format!("resolve({name}): {e}"))?;
         if meta.is_none() {
             filename = source.file_name.clone();
             meta = Some(FileMeta {
@@ -677,9 +754,18 @@ impl Render for AppView {
             .title
             .clone()
             .unwrap_or_else(|| "Chat".to_string());
+        let bot_names = if self.bot_usernames.is_empty() {
+            format!("{bot_count} bot(s) in chat")
+        } else {
+            self.bot_usernames
+                .iter()
+                .map(|name| format!("@{name}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         let chat_meta = match self.config.chat.chat_id {
-            Some(_) => format!("{chat_title} · {bot_count} bot(s) in chat"),
-            None => format!("No chat linked · {bot_count} bot(s) ready"),
+            Some(_) => format!("{chat_title} - {bot_names}"),
+            None => format!("No chat linked - {bot_names}"),
         };
 
         div()
@@ -946,8 +1032,6 @@ impl Render for AppView {
                                 div()
                                     .flex_1()
                                     .min_h_0()
-                                    .p_3()
-                                    .gap_2()
                                     .flex()
                                     .flex_col()
                                     .overflow_y_scrollbar()
@@ -1008,73 +1092,106 @@ impl Render for AppView {
     }
 }
 impl AppView {
-    fn render_row(&self, row: &DownloadRow, cx: &Context<Self>) -> impl IntoElement {
-        let pct = row.progress();
+    fn render_row(&self, row: &DownloadRow, _cx: &Context<Self>) -> impl IntoElement {
         let status_text = match row.status {
             Status::Downloading => "Downloading",
             Status::Completed => "Completed",
             Status::Failed => "Failed",
         };
         let status_color = match row.status {
-            Status::Completed => rgb(0x4cc38a),
+            Status::Completed => rgb(0x4a9fe0),
             Status::Failed => rgb(0xe5484d),
             Status::Downloading => rgb(0x5aa9e6),
         };
-        let row_id = row.id;
-        let remove = row.id;
-        v_flex()
-            .p_4()
+        let size_text = if row.size > 0 {
+            format_size(row.size)
+        } else {
+            format_size(row.downloaded)
+        };
+        let speed_text = format_speed(row.speed);
+        h_flex()
+            .w_full()
+            .h(px(40.))
+            .flex_shrink_0()
+            .items_center()
             .gap_3()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(rgb(0x232836))
-            .bg(rgb(0x161a24))
+            .px_3()
+            .border_b_1()
+            .border_color(rgb(0x1c202b))
             .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_medium()
-                            .text_color(rgb(0xeef0f5))
-                            .child(row.name.clone()),
-                    )
-                    .child(div().flex_1())
-                    .child(div().text_xs().text_color(status_color).child(status_text)),
+                div()
+                    .w(px(14.))
+                    .h(px(14.))
+                    .flex_shrink_0()
+                    .rounded(px(3.))
+                    .border_1()
+                    .border_color(rgb(0x4a5060)),
             )
             .child(
                 div()
-                    .text_xs()
+                    .flex_shrink_0()
+                    .text_color(rgb(0x5aa9e6))
+                    .child(Icon::default().data(FOLDER_SVG).size(px(16.))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
                     .truncate()
-                    .text_color(rgb(0x8b93a6))
-                    .child(row.url.clone()),
+                    .text_sm()
+                    .text_color(rgb(0xeef0f5))
+                    .child(row.name.clone()),
             )
             .child(
-                Progress::new(("progress", row_id))
-                    .value(pct)
-                    .color(status_color),
+                div()
+                    .w(px(78.))
+                    .flex_shrink_0()
+                    .text_right()
+                    .text_sm()
+                    .text_color(rgb(0xb7bdc9))
+                    .child(size_text),
             )
             .child(
-                h_flex()
-                    .gap_4()
-                    .text_xs()
+                div()
+                    .w(px(96.))
+                    .flex_shrink_0()
+                    .text_sm()
+                    .text_color(status_color)
+                    .child(status_text),
+            )
+            .child(
+                div()
+                    .w(px(18.))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_center()
                     .text_color(rgb(0x8b93a6))
-                    .child(format!(
-                        "{} / {}",
-                        format_bytes(row.downloaded),
-                        format_bytes(row.size)
-                    ))
-                    .child(format!("{:.1} MiB/s", row.speed / 1024.0 / 1024.0))
-                    .child(div().flex_1())
-                    .child(
-                        Button::new(("remove", remove))
-                            .ghost()
-                            .xsmall()
-                            .label("Remove")
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.remove_selected(remove, cx);
-                            })),
-                    ),
+                    .child(Icon::default().data(MORE_VERTICAL_SVG).size(px(14.))),
+            )
+            .child(
+                div()
+                    .w(px(60.))
+                    .flex_shrink_0()
+                    .text_sm()
+                    .text_color(rgb(0xb7bdc9))
+                    .child(speed_text.clone()),
+            )
+            .child(
+                div()
+                    .w(px(60.))
+                    .flex_shrink_0()
+                    .text_sm()
+                    .text_color(rgb(0xb7bdc9))
+                    .child(speed_text),
+            )
+            .child(
+                div()
+                    .w(px(120.))
+                    .flex_shrink_0()
+                    .text_right()
+                    .text_sm()
+                    .text_color(rgb(0xb7bdc9))
+                    .child(row.added_at.clone()),
             )
     }
 
@@ -1246,15 +1363,28 @@ impl AppView {
     }
 }
 
-fn format_bytes(n: u64) -> String {
-    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
+fn format_size(n: u64) -> String {
+    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
     let mut value = n as f64;
     let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
+    while value >= 1000.0 && unit + 1 < UNITS.len() {
+        value /= 1000.0;
         unit += 1;
     }
-    format!("{value:.1} {}", UNITS[unit])
+    let text = if unit == 0 || value.fract() < 0.05 {
+        format!("{:.0}", value)
+    } else {
+        format!("{:.1}", value)
+    };
+    format!("{} {}", text, UNITS[unit])
+}
+
+fn format_speed(bytes_per_sec: f64) -> String {
+    if bytes_per_sec < 1.0 {
+        "0 B/s".to_string()
+    } else {
+        format!("{}/s", format_size(bytes_per_sec as u64))
+    }
 }
 
 fn main() {
@@ -1304,6 +1434,10 @@ fn main() {
                         AppView::apply_chat_ready(app, id, access_hash)
                     }
                     UiEvent::ChatTitle(title) => AppView::apply_chat_title(app, title),
+                    UiEvent::BotUsernames(usernames) => {
+                        AppView::apply_bot_usernames(app, usernames)
+                    }
+                    UiEvent::BotsReady(clients) => AppView::apply_bots_ready(app, clients),
                     UiEvent::Notice(message) => AppView::apply_notice(app, message),
                 });
             }

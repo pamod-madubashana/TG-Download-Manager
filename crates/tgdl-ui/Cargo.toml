@@ -5,13 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "tgdl-ui"
+name = "tgdl"
 path = "src/main.rs"
 
 [dependencies]
 tgdl-core = { path = "../tgdl-core" }
+tgdl-cli = { path = "../tgdl-cli" }
 gpui-kit = "0.11"
 tokio = { workspace = true }
 raw-window-handle = "0.6"
-anyhow = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
