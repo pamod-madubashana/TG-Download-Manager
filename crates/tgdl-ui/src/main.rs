@@ -8,6 +8,7 @@ use gpui_kit::{
     WindowOptions, div, prelude::*, px, rgb, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -146,6 +147,7 @@ struct DownloadRow {
     per_source: Vec<u64>,
     last_bytes: u64,
     last_at: Instant,
+    speed_samples: VecDeque<(Instant, u64)>,
     added_at: SharedString,
     path: SharedString,
     paused: bool,
@@ -160,6 +162,7 @@ impl DownloadRow {
                 .unwrap_or("download")
                 .to_string()
         });
+        let now = Instant::now();
         Self {
             id,
             name: name.into(),
@@ -170,7 +173,8 @@ impl DownloadRow {
             status: Status::Downloading,
             per_source: Vec::new(),
             last_bytes: 0,
-            last_at: Instant::now(),
+            last_at: now,
+            speed_samples: std::collections::VecDeque::from([(now, 0u64)]),
             added_at: added_at_label().into(),
             path: "".into(),
             paused: false,
@@ -324,16 +328,37 @@ impl AppView {
         AppViews::update(cx, |view, cx| {
             if let Some(row) = view.downloads.iter_mut().find(|r| r.id == id) {
                 let now = Instant::now();
-                let elapsed = now.duration_since(row.last_at).as_secs_f64().max(0.001);
+                row.speed_samples.push_back((now, update.downloaded));
+                while row.speed_samples.front().is_some_and(|(t, _)| {
+                    now.duration_since(*t) > std::time::Duration::from_secs(2)
+                }) {
+                    row.speed_samples.pop_front();
+                }
+                let inst_speed = match (
+                    row.speed_samples.front().copied(),
+                    row.speed_samples.back().copied(),
+                ) {
+                    (Some((t0, b0)), Some((t1, b1))) if t1 > t0 && b1 >= b0 => {
+                        (b1 - b0) as f64 / t1.duration_since(t0).as_secs_f64()
+                    }
+                    _ => 0.0,
+                };
                 let delta = update.downloaded.saturating_sub(row.last_bytes);
                 if delta > 0 {
-                    row.speed = delta as f64 / elapsed;
                     row.last_bytes = update.downloaded;
                     row.last_at = now;
-                } else if elapsed >= 1.5 {
-                    row.speed = 0.0;
-                    row.last_bytes = update.downloaded;
-                    row.last_at = now;
+                    row.speed = if row.speed <= 0.0 {
+                        inst_speed
+                    } else {
+                        row.speed * 0.65 + inst_speed * 0.35
+                    };
+                } else if now.duration_since(row.last_at).as_secs_f64() >= 1.5 {
+                    row.speed *= 0.55;
+                    if row.speed < 1024.0 {
+                        row.speed = 0.0;
+                    }
+                } else {
+                    row.speed = row.speed * 0.85 + inst_speed * 0.15;
                 }
                 row.downloaded = update.downloaded;
                 row.size = update.total;
@@ -465,6 +490,11 @@ impl AppView {
             };
             if row.paused {
                 row.speed = 0.0;
+            } else {
+                let now = Instant::now();
+                row.last_at = now;
+                row.speed_samples.clear();
+                row.speed_samples.push_back((now, row.downloaded));
             }
             self.status = if row.paused {
                 "Download paused".into()
@@ -473,6 +503,40 @@ impl AppView {
             };
         }
         cx.notify();
+    }
+
+    fn tick_speeds(cx: &mut App) {
+        AppViews::update(cx, |view, cx| {
+            let now = Instant::now();
+            let mut changed = false;
+            for row in &mut view.downloads {
+                if row.status != Status::Downloading || row.paused {
+                    continue;
+                }
+                let idle = now.duration_since(row.last_at).as_secs_f64();
+                if idle >= 0.5 {
+                    let inst = match (
+                        row.speed_samples.front().copied(),
+                        row.speed_samples.back().copied(),
+                    ) {
+                        (Some((t0, b0)), Some((t1, b1))) if t1 > t0 && b1 >= b0 => {
+                            (b1 - b0) as f64 / t1.duration_since(t0).as_secs_f64()
+                        }
+                        _ => 0.0,
+                    };
+                    let target = if idle >= 2.0 { 0.0 } else { inst * 0.7 };
+                    let new_speed = row.speed * 0.72 + target * 0.28;
+                    let new_speed = if new_speed < 512.0 { 0.0 } else { new_speed };
+                    if (new_speed - row.speed).abs() > 1.0 {
+                        row.speed = new_speed;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                cx.notify();
+            }
+        });
     }
 
     fn enqueue(&mut self, link: String, name: Option<String>) -> usize {
@@ -1544,6 +1608,15 @@ fn main() {
                     UiEvent::Notice(message) => AppView::apply_notice(app, message),
                     UiEvent::PauseTx(id, pause_tx) => AppView::apply_pause_tx(app, id, pause_tx),
                 });
+            }
+        })
+        .detach();
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+                cx.update(AppView::tick_speeds);
             }
         })
         .detach();
