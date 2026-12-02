@@ -330,35 +330,13 @@ impl AppView {
                 let now = Instant::now();
                 row.speed_samples.push_back((now, update.downloaded));
                 while row.speed_samples.front().is_some_and(|(t, _)| {
-                    now.duration_since(*t) > std::time::Duration::from_secs(2)
+                    now.duration_since(*t) > std::time::Duration::from_secs(6)
                 }) {
                     row.speed_samples.pop_front();
                 }
-                let inst_speed = match (
-                    row.speed_samples.front().copied(),
-                    row.speed_samples.back().copied(),
-                ) {
-                    (Some((t0, b0)), Some((t1, b1))) if t1 > t0 && b1 >= b0 => {
-                        (b1 - b0) as f64 / t1.duration_since(t0).as_secs_f64()
-                    }
-                    _ => 0.0,
-                };
-                let delta = update.downloaded.saturating_sub(row.last_bytes);
-                if delta > 0 {
+                if update.downloaded > row.last_bytes {
                     row.last_bytes = update.downloaded;
                     row.last_at = now;
-                    row.speed = if row.speed <= 0.0 {
-                        inst_speed
-                    } else {
-                        row.speed * 0.65 + inst_speed * 0.35
-                    };
-                } else if now.duration_since(row.last_at).as_secs_f64() >= 1.5 {
-                    row.speed *= 0.55;
-                    if row.speed < 1024.0 {
-                        row.speed = 0.0;
-                    }
-                } else {
-                    row.speed = row.speed * 0.85 + inst_speed * 0.15;
                 }
                 row.downloaded = update.downloaded;
                 row.size = update.total;
@@ -514,23 +492,29 @@ impl AppView {
                     continue;
                 }
                 let idle = now.duration_since(row.last_at).as_secs_f64();
-                if idle >= 0.5 {
-                    let inst = match (
-                        row.speed_samples.front().copied(),
-                        row.speed_samples.back().copied(),
-                    ) {
-                        (Some((t0, b0)), Some((t1, b1))) if t1 > t0 && b1 >= b0 => {
-                            (b1 - b0) as f64 / t1.duration_since(t0).as_secs_f64()
-                        }
-                        _ => 0.0,
-                    };
-                    let target = if idle >= 2.0 { 0.0 } else { inst * 0.7 };
-                    let new_speed = row.speed * 0.72 + target * 0.28;
-                    let new_speed = if new_speed < 512.0 { 0.0 } else { new_speed };
-                    if (new_speed - row.speed).abs() > 1.0 {
-                        row.speed = new_speed;
-                        changed = true;
+                let inst = match (
+                    row.speed_samples.front().copied(),
+                    row.speed_samples.back().copied(),
+                ) {
+                    (Some((t0, b0)), Some((t1, b1))) if t1 > t0 && b1 >= b0 => {
+                        (b1 - b0) as f64 / t1.duration_since(t0).as_secs_f64()
                     }
+                    _ => 0.0,
+                };
+                let target = if idle >= 3.0 { 0.0 } else { inst };
+                let new_speed = if row.speed <= 0.0 {
+                    target
+                } else {
+                    row.speed * 0.82 + target * 0.18
+                };
+                let new_speed = if new_speed < 512.0 && target < 512.0 {
+                    0.0
+                } else {
+                    new_speed
+                };
+                if (new_speed - row.speed).abs() > 256.0 || (new_speed == 0.0 && row.speed > 0.0) {
+                    row.speed = new_speed;
+                    changed = true;
                 }
             }
             if changed {
