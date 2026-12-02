@@ -23,6 +23,8 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 const CHEVRON_DOWN_SVG: &[u8] = include_bytes!("../assets/icons/chevron-down.svg");
 const FOLDER_SVG: &[u8] = include_bytes!("../assets/icons/folder.svg");
 const MORE_VERTICAL_SVG: &[u8] = include_bytes!("../assets/icons/more-vertical.svg");
+const PAUSE_SVG: &[u8] = include_bytes!("../assets/icons/pause.svg");
+const PLAY_SVG: &[u8] = include_bytes!("../assets/icons/play.svg");
 const PAPER_PLANE_SVG: &[u8] = include_bytes!("../assets/icons/paper-plane.svg");
 const SETTINGS_SVG: &[u8] = include_bytes!("../assets/icons/settings.svg");
 const WINDOW_MINIMIZE_SVG: &[u8] = include_bytes!("../assets/icons/window-minimize.svg");
@@ -122,6 +124,7 @@ fn runtime() -> tokio::runtime::Handle {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
     Downloading,
+    Paused,
     Completed,
     Failed,
 }
@@ -140,6 +143,8 @@ struct DownloadRow {
     last_at: Instant,
     added_at: SharedString,
     path: SharedString,
+    paused: bool,
+    pause_tx: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 impl DownloadRow {
@@ -163,6 +168,8 @@ impl DownloadRow {
             last_at: Instant::now(),
             added_at: added_at_label().into(),
             path: "".into(),
+            paused: false,
+            pause_tx: None,
         }
     }
 }
@@ -178,6 +185,7 @@ enum UiEvent {
     BotUsernames(Vec<String>),
     BotsReady(SharedClients),
     Notice(String),
+    PauseTx(usize, tokio::sync::watch::Sender<bool>),
 }
 
 struct AppView {
@@ -319,7 +327,9 @@ impl AppView {
                 row.downloaded = update.downloaded;
                 row.size = update.total;
                 row.per_source = update.per_source;
-                row.status = Status::Downloading;
+                if !row.paused {
+                    row.status = Status::Downloading;
+                }
             }
             cx.notify();
         });
@@ -418,6 +428,40 @@ impl AppView {
             view.status = message.into();
             cx.notify();
         });
+    }
+
+    fn apply_pause_tx(cx: &mut App, id: usize, pause_tx: tokio::sync::watch::Sender<bool>) {
+        AppViews::update(cx, |view, _cx| {
+            if let Some(row) = view.downloads.iter_mut().find(|r| r.id == id) {
+                row.pause_tx = Some(pause_tx);
+            }
+        });
+    }
+
+    fn toggle_pause(&mut self, id: usize, cx: &mut Context<Self>) {
+        if let Some(row) = self.downloads.iter_mut().find(|r| r.id == id) {
+            if row.status == Status::Completed || row.status == Status::Failed {
+                return;
+            }
+            row.paused = !row.paused;
+            if let Some(tx) = &row.pause_tx {
+                let _ = tx.send(row.paused);
+            }
+            row.status = if row.paused {
+                Status::Paused
+            } else {
+                Status::Downloading
+            };
+            if row.paused {
+                row.speed = 0.0;
+            }
+            self.status = if row.paused {
+                "Download paused".into()
+            } else {
+                "Download resumed".into()
+            };
+        }
+        cx.notify();
     }
 
     fn enqueue(&mut self, link: String, name: Option<String>) -> usize {
@@ -701,6 +745,8 @@ async fn run_download(
             let _ = forward.send(UiEvent::Progress(id, update));
         }
     });
+    let (pause_tx, pause_rx) = tokio::sync::watch::channel(false);
+    let _ = tx.send(UiEvent::PauseTx(id, pause_tx));
 
     let out_dir = if out.is_empty() {
         config.download.output_dir.clone()
@@ -719,6 +765,7 @@ async fn run_download(
         max_global_concurrency: config.download.max_global_concurrency.max(1),
         progress_tx: Some(ptx),
         recovery_path: Some(part.with_extension("state")),
+        pause: Some(pause_rx),
         ..Default::default()
     };
     manager
@@ -1092,15 +1139,18 @@ impl Render for AppView {
     }
 }
 impl AppView {
-    fn render_row(&self, row: &DownloadRow, _cx: &Context<Self>) -> impl IntoElement {
+    fn render_row(&self, row: &DownloadRow, cx: &Context<Self>) -> impl IntoElement {
+        let row_id = row.id;
         let status_text = match row.status {
             Status::Downloading => "Downloading",
+            Status::Paused => "Paused",
             Status::Completed => "Completed",
             Status::Failed => "Failed",
         };
         let status_color = match row.status {
             Status::Completed => rgb(0x4a9fe0),
             Status::Failed => rgb(0xe5484d),
+            Status::Paused => rgb(0xf0b429),
             Status::Downloading => rgb(0x5aa9e6),
         };
         let size_text = if row.size > 0 {
@@ -1108,7 +1158,14 @@ impl AppView {
         } else {
             format_size(row.downloaded)
         };
-        let speed_text = format_speed(row.speed);
+        let speed_text = if row.status == Status::Downloading {
+            format_speed(row.speed)
+        } else {
+            "0 B/s".to_string()
+        };
+        let toggle_icon = if row.paused { PLAY_SVG } else { PAUSE_SVG };
+        let can_toggle = matches!(row.status, Status::Downloading | Status::Paused);
+
         h_flex()
             .w_full()
             .h(px(40.))
@@ -1126,6 +1183,30 @@ impl AppView {
                     .rounded(px(3.))
                     .border_1()
                     .border_color(rgb(0x4a5060)),
+            )
+            .child(
+                div()
+                    .id(("toggle", row_id as u64))
+                    .w(px(20.))
+                    .h(px(20.))
+                    .flex_shrink_0()
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(if can_toggle {
+                        rgb(0xb7bdc9)
+                    } else {
+                        rgb(0x4a5060)
+                    })
+                    .when(can_toggle, |this| {
+                        this.cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x2a3140)))
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.toggle_pause(row_id, cx)
+                            }))
+                    })
+                    .child(Icon::default().data(toggle_icon).size(px(14.))),
             )
             .child(
                 div()
@@ -1170,15 +1251,7 @@ impl AppView {
             )
             .child(
                 div()
-                    .w(px(60.))
-                    .flex_shrink_0()
-                    .text_sm()
-                    .text_color(rgb(0xb7bdc9))
-                    .child(speed_text.clone()),
-            )
-            .child(
-                div()
-                    .w(px(60.))
+                    .w(px(72.))
                     .flex_shrink_0()
                     .text_sm()
                     .text_color(rgb(0xb7bdc9))
@@ -1439,6 +1512,7 @@ fn main() {
                     }
                     UiEvent::BotsReady(clients) => AppView::apply_bots_ready(app, clients),
                     UiEvent::Notice(message) => AppView::apply_notice(app, message),
+                    UiEvent::PauseTx(id, pause_tx) => AppView::apply_pause_tx(app, id, pause_tx),
                 });
             }
         })
