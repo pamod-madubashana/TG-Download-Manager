@@ -1,23 +1,81 @@
-use dioxus::desktop::use_window;
-use dioxus::prelude::*;
-use futures_channel::mpsc::UnboundedSender;
-use futures_util::StreamExt;
-use std::sync::{OnceLock, RwLock};
+use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{Icon, Sizable as _, TitleBar, h_flex, v_flex};
+use gpui_kit::{
+    App, Bounds, Context, Entity, Render, SharedString, Window, WindowBounds, WindowControlArea,
+    WindowOptions, div, prelude::*, px, rgb, size,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Instant;
-use tgdl_core::bots::{QueuedFile, add_bots, ensure_chat, listener};
+use tgdl_core::bots::{QueuedFile, add_bots, chat_title, ensure_chat, listener};
+use tgdl_core::download::{DownloadManager, DownloadState, ManagerOptions, verify_access};
 use tgdl_core::source::ChunkSource;
 use tgdl_core::source::telegram::TelegramSource;
 use tgdl_core::{
-    BotConfig, BotPool, Config, DownloadPlan, FileMeta, Scheduler, SchedulerOptions, verify,
+    BotConfig, BotPool, Config, DownloadPlan, FileMeta, ProgressUpdate, Scheduler, SchedulerOptions,
 };
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-const CHEVRON_PATH: &str =
-    "M18 8L12.2278 14.7343C12.108 14.8739 11.892 14.8739 11.7722 14.7343L6 8";
-const GEAR_PATH: &str = "M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.06-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94L14.4 2.81c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41L9.25 5.35c-.59.24-1.13.56-1.62.94L5.24 5.33c-.22-.08-.47 0-.59.22L2.73 8.87c-.11.2-.06.47.13.61l2.03 1.58c-.04.3-.06.62-.06.94s.02.64.06.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .43-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.11-.2.06-.47-.12-.61l-2.03-1.58zM12 15.6a3.6 3.6 0 1 1 0-7.2 3.6 3.6 0 0 1 0 7.2z";
+const CHEVRON_DOWN_SVG: &[u8] = include_bytes!("../assets/icons/chevron-down.svg");
+const PAPER_PLANE_SVG: &[u8] = include_bytes!("../assets/icons/paper-plane.svg");
+const SETTINGS_SVG: &[u8] = include_bytes!("../assets/icons/settings.svg");
+const WINDOW_MINIMIZE_SVG: &[u8] = include_bytes!("../assets/icons/window-minimize.svg");
+const WINDOW_MAXIMIZE_SVG: &[u8] = include_bytes!("../assets/icons/window-maximize.svg");
+const WINDOW_RESTORE_SVG: &[u8] = include_bytes!("../assets/icons/window-restore.svg");
+const WINDOW_CLOSE_SVG: &[u8] = include_bytes!("../assets/icons/window-close.svg");
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: isize,
+        dw_attribute: i32,
+        pv_attribute: *const std::ffi::c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
 
 static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
-static EVENT_TX: OnceLock<RwLock<Option<UnboundedSender<UiEvent>>>> = OnceLock::new();
+
+fn force_dark_caption(window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            let hwnd = win32.hwnd.get();
+            let enabled: i32 = 1;
+            let caption_color: u32 = 0x001b1310;
+            let text_color: u32 = 0x00ffffff;
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    20,
+                    &enabled as *const i32 as *const std::ffi::c_void,
+                    std::mem::size_of::<i32>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    35,
+                    &caption_color as *const u32 as *const std::ffi::c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    36,
+                    &text_color as *const u32 as *const std::ffi::c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = window;
+}
 
 fn runtime() -> tokio::runtime::Handle {
     RUNTIME
@@ -33,18 +91,6 @@ fn runtime() -> tokio::runtime::Handle {
         .clone()
 }
 
-fn event_bus() -> &'static RwLock<Option<UnboundedSender<UiEvent>>> {
-    EVENT_TX.get_or_init(|| RwLock::new(None))
-}
-
-fn send_event(event: UiEvent) {
-    if let Ok(guard) = event_bus().read()
-        && let Some(tx) = guard.as_ref()
-    {
-        let _ = tx.unbounded_send(event);
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
     Downloading,
@@ -52,18 +98,18 @@ enum Status {
     Failed,
 }
 
-#[derive(Clone)]
 struct DownloadRow {
     id: usize,
-    name: String,
-    url: String,
+    name: SharedString,
+    url: SharedString,
     size: u64,
     downloaded: u64,
     speed: f64,
     status: Status,
+    per_source: Vec<u64>,
     last_bytes: u64,
     last_at: Instant,
-    path: String,
+    path: SharedString,
 }
 
 impl DownloadRow {
@@ -76,157 +122,510 @@ impl DownloadRow {
         });
         Self {
             id,
-            name,
-            url,
+            name: name.into(),
+            url: url.into(),
             size: 0,
             downloaded: 0,
             speed: 0.0,
             status: Status::Downloading,
+            per_source: Vec::new(),
             last_bytes: 0,
             last_at: Instant::now(),
-            path: String::new(),
+            path: "".into(),
+        }
+    }
+
+    fn progress(&self) -> f32 {
+        if self.size == 0 {
+            0.0
+        } else {
+            (self.downloaded as f32 / self.size as f32) * 100.0
         }
     }
 }
 
 enum UiEvent {
-    Progress(usize, tgdl_core::ProgressUpdate),
-    Meta(usize, u64, usize),
+    Progress(usize, ProgressUpdate),
+    Meta(usize, u64, Vec<String>),
     Done(usize, String),
     Failed(usize, String),
     Queued(QueuedFile),
     ChatReady(i64, i64),
+    ChatTitle(String),
     Notice(String),
 }
 
-#[component]
-fn ChevronDown() -> Element {
-    rsx! {
-        svg {
-            width: "12",
-            height: "12",
-            view_box: "0 0 24 24",
-            fill: "none",
-            path {
-                d: CHEVRON_PATH,
-                stroke: "currentColor",
-                stroke_width: "2",
-                stroke_linecap: "round",
+struct AppView {
+    output_input: Entity<InputState>,
+    search_input: Entity<InputState>,
+    api_id_input: Entity<InputState>,
+    api_hash_input: Entity<InputState>,
+    chunk_input: Entity<InputState>,
+    request_input: Entity<InputState>,
+    slots_input: Entity<InputState>,
+    global_input: Entity<InputState>,
+    attempts_input: Entity<InputState>,
+    chat_id_input: Entity<InputState>,
+    bot_token_inputs: Vec<Entity<InputState>>,
+    downloads: Vec<DownloadRow>,
+    show_settings: bool,
+    listener_started: bool,
+    status: SharedString,
+    config: Arc<Config>,
+    next_id: usize,
+    event_tx: UnboundedSender<UiEvent>,
+}
+
+impl AppView {
+    fn new(window: &mut Window, cx: &mut App) -> (Self, UnboundedReceiver<UiEvent>) {
+        let (config, initial_status) = match Config::load() {
+            Ok(config) => {
+                let status = if config.telegram.api_id == 0 {
+                    "Open Settings to configure"
+                } else {
+                    "Ready"
+                };
+                (config, status.to_string())
             }
-        }
+            Err(e) => (Config::default(), format!("Config error: {e}")),
+        };
+        let config = Arc::new(config);
+        let output_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("downloads")
+                .default_value(config.download.output_dir.clone())
+        });
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let api_id_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("API ID")
+                .default_value(config.telegram.api_id.to_string())
+        });
+        let api_hash_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("API hash")
+                .default_value(config.telegram.api_hash.clone())
+        });
+        let chunk_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("512")
+                .default_value(config.download.chunk_size_kib.to_string())
+        });
+        let request_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("1024")
+                .default_value(config.download.request_size_kib.to_string())
+        });
+        let slots_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("2")
+                .default_value(config.download.slots_per_bot.to_string())
+        });
+        let global_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("12")
+                .default_value(config.download.max_global_concurrency.to_string())
+        });
+        let attempts_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("6")
+                .default_value(config.download.max_attempts_per_chunk.to_string())
+        });
+        let chat_id_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Chat ID")
+                .default_value(
+                    config
+                        .chat
+                        .chat_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_default(),
+                )
+        });
+        let bot_token_inputs = config
+            .bots
+            .iter()
+            .map(|bot| {
+                cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("Bot token")
+                        .default_value(bot.token.clone())
+                })
+            })
+            .collect();
+        let (event_tx, rx) = mpsc::unbounded_channel::<UiEvent>();
+        let view = Self {
+            output_input,
+            search_input,
+            api_id_input,
+            api_hash_input,
+            chunk_input,
+            request_input,
+            slots_input,
+            global_input,
+            attempts_input,
+            chat_id_input,
+            bot_token_inputs,
+            downloads: Vec::new(),
+            show_settings: false,
+            listener_started: false,
+            status: initial_status.into(),
+            config,
+            next_id: 1,
+            event_tx,
+        };
+        (view, rx)
     }
-}
 
-#[component]
-fn GearIcon() -> Element {
-    rsx! {
-        svg {
-            width: "14",
-            height: "14",
-            view_box: "0 0 24 24",
-            fill: "currentColor",
-            path { d: GEAR_PATH }
-        }
-    }
-}
-
-#[component]
-fn MinimizeIcon() -> Element {
-    rsx! {
-        svg {
-            width: "12",
-            height: "12",
-            view_box: "0 0 12 12",
-            fill: "none",
-            stroke: "currentColor",
-            stroke_width: "1",
-            path { d: "M2 6H10" }
-        }
-    }
-}
-
-#[component]
-fn MaximizeIcon() -> Element {
-    rsx! {
-        svg {
-            width: "12",
-            height: "12",
-            view_box: "0 0 12 12",
-            fill: "none",
-            stroke: "currentColor",
-            stroke_width: "1",
-            path { d: "M2.5 2.5H9.5V9.5H2.5Z" }
-        }
-    }
-}
-
-#[component]
-fn CloseIcon() -> Element {
-    rsx! {
-        svg {
-            width: "12",
-            height: "12",
-            view_box: "0 0 12 12",
-            fill: "none",
-            stroke: "currentColor",
-            stroke_width: "1",
-            path { d: "M2 2L10 10M10 2L2 10" }
-        }
-    }
-}
-
-#[component]
-fn Field(label: String, value: String, oninput: EventHandler<String>) -> Element {
-    rsx! {
-        div { style: "display:flex;flex-direction:column;gap:4px;",
-            label { style: "font-size:12px;color:#6f6f6f;", "{label}" }
-            input {
-                style: "height:32px;padding:0 9px;border:1px solid #2e2e2e;border-radius:6px;background:#141414;color:#d8d8d8;outline:none;box-sizing:border-box;",
-                value: "{value}",
-                oninput: move |evt| oninput.call(evt.value()),
+    fn apply_progress(cx: &mut App, id: usize, update: ProgressUpdate) {
+        AppViews::update(cx, |view, cx| {
+            if let Some(row) = view.downloads.iter_mut().find(|r| r.id == id) {
+                let now = Instant::now();
+                let elapsed = now.duration_since(row.last_at).as_secs_f64().max(0.001);
+                let delta = update.downloaded.saturating_sub(row.last_bytes);
+                row.speed = delta as f64 / elapsed;
+                row.last_bytes = update.downloaded;
+                row.last_at = now;
+                row.downloaded = update.downloaded;
+                row.size = update.total;
+                row.per_source = update.per_source;
+                row.status = Status::Downloading;
             }
+            cx.notify();
+        });
+    }
+
+    fn apply_meta(cx: &mut App, id: usize, size: u64, bots: Vec<String>) {
+        AppViews::update(cx, |view, cx| {
+            if let Some(row) = view.downloads.iter_mut().find(|r| r.id == id) {
+                row.size = size;
+                row.per_source = vec![0; bots.len()];
+            }
+            cx.notify();
+        });
+    }
+
+    fn apply_done(cx: &mut App, id: usize, path: String) {
+        AppViews::update(cx, |view, cx| {
+            if let Some(row) = view.downloads.iter_mut().find(|r| r.id == id) {
+                row.status = Status::Completed;
+                row.downloaded = row.size;
+                row.speed = 0.0;
+                row.path = path.into();
+            }
+            view.status = "Download complete".into();
+            cx.notify();
+        });
+    }
+
+    fn apply_failed(cx: &mut App, id: usize, err: String) {
+        AppViews::update(cx, |view, cx| {
+            if let Some(row) = view.downloads.iter_mut().find(|r| r.id == id) {
+                row.status = Status::Failed;
+                row.speed = 0.0;
+            }
+            view.status = err.into();
+            cx.notify();
+        });
+    }
+
+    fn apply_queued(cx: &mut App, file: QueuedFile) {
+        AppViews::update(cx, |view, cx| {
+            let out = view.config.download.output_dir.clone();
+            let id = view.enqueue(file.link.clone(), Some(file.name.clone()));
+            view.status = format!("Queued {}", file.name).into();
+            view.launch_download(id, file.link, out, cx);
+            cx.notify();
+        });
+    }
+
+    fn apply_chat_ready(cx: &mut App, id: i64, access_hash: i64) {
+        AppViews::update(cx, |view, cx| {
+            let mut config = (*view.config).clone();
+            config.chat.chat_id = Some(id);
+            config.chat.access_hash = Some(access_hash);
+            if let Err(e) = config.save() {
+                view.status = format!("Chat created but save failed: {e}").into();
+            } else {
+                view.config = Arc::new(config);
+                view.status = format!("Chat ready: {id}").into();
+            }
+            view.spawn_listener();
+            cx.notify();
+        });
+    }
+
+    fn apply_chat_title(cx: &mut App, title: String) {
+        AppViews::update(cx, |view, cx| {
+            let mut config = (*view.config).clone();
+            config.chat.title = Some(title);
+            if let Err(e) = config.save() {
+                view.status = format!("Chat title save failed: {e}").into();
+            } else {
+                view.config = Arc::new(config);
+            }
+            cx.notify();
+        });
+    }
+
+    fn apply_notice(cx: &mut App, message: String) {
+        AppViews::update(cx, |view, cx| {
+            view.status = message.into();
+            cx.notify();
+        });
+    }
+
+    fn enqueue(&mut self, link: String, name: Option<String>) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.downloads.push(DownloadRow::new(id, link, name));
+        id
+    }
+
+    fn launch_download(&mut self, id: usize, link: String, out: String, cx: &mut Context<Self>) {
+        if link.trim().is_empty() {
+            self.status = "Queued message has no link".into();
+            cx.notify();
+            return;
         }
+        self.status = "Resolving file...".into();
+        let cfg = (*self.config).clone();
+        let tx = self.event_tx.clone();
+        runtime().spawn(async move {
+            match run_download(cfg, link, out, id, tx.clone()).await {
+                Ok(path) => {
+                    let _ = tx.send(UiEvent::Done(id, path));
+                }
+                Err(e) => {
+                    let _ = tx.send(UiEvent::Failed(id, e));
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    fn add_bot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.bot_token_inputs
+            .push(cx.new(|cx| InputState::new(window, cx).placeholder("Bot token")));
+        cx.notify();
+    }
+
+    fn remove_bot(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.bot_token_inputs.len() {
+            self.bot_token_inputs.remove(index);
+        }
+        cx.notify();
+    }
+
+    fn spawn_listener(&mut self) {
+        if self.listener_started {
+            return;
+        }
+        let Some(chat_id) = self.config.chat.chat_id else {
+            return;
+        };
+        if !self.config.chat.listen {
+            return;
+        }
+        self.listener_started = true;
+        let cfg = (*self.config).clone();
+        let tx = self.event_tx.clone();
+        runtime().spawn(async move {
+            let mut pool = match BotPool::from_config(&cfg).await {
+                Ok(pool) => pool,
+                Err(e) => {
+                    let _ = tx.send(UiEvent::Notice(format!("listener sign-in: {e}")));
+                    return;
+                }
+            };
+            let clients: Vec<_> = pool.bots.iter().map(|bot| bot.client.clone()).collect();
+            if clients.is_empty() {
+                let _ = tx.send(UiEvent::Notice("no bots configured".into()));
+                return;
+            }
+            let updates: Vec<_> = (0..pool.bots.len())
+                .filter_map(|index| pool.take_updates(index))
+                .collect();
+            if updates.len() != clients.len() {
+                let _ = tx.send(UiEvent::Notice("listener updates unavailable".into()));
+                return;
+            }
+            if let Ok(title) = chat_title(&clients[0], chat_id).await {
+                let _ = tx.send(UiEvent::ChatTitle(title));
+            }
+            let (file_tx, mut file_rx) = mpsc::unbounded_channel::<QueuedFile>();
+            let forward = tx.clone();
+            tokio::spawn(async move {
+                while let Some(file) = file_rx.recv().await {
+                    let _ = forward.send(UiEvent::Queued(file));
+                }
+            });
+            if let Err(e) = listener::listen(clients, updates, chat_id, file_tx).await {
+                let _ = tx.send(UiEvent::Notice(format!("listener: {e}")));
+            }
+            drop(pool);
+        });
+    }
+
+    fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let mut config = (*self.config).clone();
+        config.telegram.api_id = self.api_id_input.read(cx).value().parse().unwrap_or(0);
+        config.telegram.api_hash = self.api_hash_input.read(cx).value().to_string();
+        config.download.output_dir = self.output_input.read(cx).value().to_string();
+        config.download.chunk_size_kib = self.chunk_input.read(cx).value().parse().unwrap_or(8192);
+        config.download.request_size_kib =
+            self.request_input.read(cx).value().parse().unwrap_or(1024);
+        config.download.slots_per_bot = self.slots_input.read(cx).value().parse().unwrap_or(2);
+        config.download.max_global_concurrency =
+            self.global_input.read(cx).value().parse().unwrap_or(12);
+        config.download.max_attempts_per_chunk =
+            self.attempts_input.read(cx).value().parse().unwrap_or(6);
+        let chat_id_text = self.chat_id_input.read(cx).value().to_string();
+        config.chat.chat_id = chat_id_text.trim().parse().ok();
+        config.bots = self
+            .bot_token_inputs
+            .iter()
+            .enumerate()
+            .map(|(i, input)| BotConfig {
+                name: format!("bot{}", i + 1),
+                token: input.read(cx).value().to_string(),
+            })
+            .collect();
+        match config.save() {
+            Ok(()) => {
+                self.config = Arc::new(config);
+                self.show_settings = false;
+                self.status = "Settings saved to config.tgdm".into();
+                self.spawn_listener();
+            }
+            Err(e) => self.status = format!("Could not save settings: {e}").into(),
+        }
+        cx.notify();
+    }
+
+    fn setup_chat(&mut self, cx: &mut Context<Self>) {
+        self.save_settings(cx);
+        let config = (*self.config).clone();
+        let tx = self.event_tx.clone();
+        self.status = "Linking chat and adding bots...".into();
+        runtime().spawn(async move {
+            let pool = match BotPool::from_config(&config).await {
+                Ok(pool) => pool,
+                Err(e) => {
+                    let _ = tx.send(UiEvent::Notice(format!("setup: {e}")));
+                    return;
+                }
+            };
+            let Some(client) = pool.first().map(|bot| bot.client.clone()) else {
+                let _ = tx.send(UiEvent::Notice("no bots configured".into()));
+                return;
+            };
+            match ensure_chat(&client, &config).await {
+                Ok(chat) => {
+                    let usernames = pool
+                        .bots
+                        .iter()
+                        .map(|bot| bot.username.clone())
+                        .collect::<Vec<_>>();
+                    if let Err(e) = add_bots(&client, chat, &usernames).await {
+                        let _ = tx.send(UiEvent::Notice(format!("add bots: {e}")));
+                        return;
+                    }
+                    let _ = tx.send(UiEvent::ChatReady(chat.id, chat.access_hash));
+                }
+                Err(e) => {
+                    let _ = tx.send(UiEvent::Notice(format!("create chat: {e}")));
+                }
+            }
+            drop(pool);
+        });
+        cx.notify();
+    }
+
+    fn remove_selected(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.downloads.retain(|r| r.id != id);
+        cx.notify();
     }
 }
 
-async fn run_download(config: Config, link: String, out: String, id: usize) -> Result<(), String> {
+struct AppViews(Entity<AppView>);
+
+impl gpui_kit::Global for AppViews {}
+
+impl AppViews {
+    fn update(cx: &mut App, f: impl FnOnce(&mut AppView, &mut Context<AppView>)) {
+        let entity = cx.global::<AppViews>().0.clone();
+        entity.update(cx, f);
+    }
+}
+
+async fn run_download(
+    config: Config,
+    link: String,
+    out: String,
+    id: usize,
+    tx: UnboundedSender<UiEvent>,
+) -> Result<String, String> {
+    let mut manager = DownloadManager::new(ManagerOptions {
+        retry_base: std::time::Duration::from_millis(50),
+        max_attempts: config.download.max_attempts_per_chunk.max(1),
+        slots_per_bot: config.download.slots_per_bot.max(1),
+        max_global_concurrency: config.download.max_global_concurrency.max(1),
+        ..ManagerOptions::default()
+    });
+    manager
+        .transition(DownloadState::Probing)
+        .map_err(|e| e.to_string())?;
     let pool = BotPool::from_config(&config)
         .await
         .map_err(|e| format!("sign in: {e}"))?;
-    let mut sources: Vec<std::sync::Arc<dyn ChunkSource>> = Vec::new();
+    let mut sources: Vec<Arc<dyn ChunkSource>> = Vec::new();
     let mut meta: Option<FileMeta> = None;
     let mut filename = String::from("download.bin");
     for bot in &pool.bots {
-        let source = TelegramSource::resolve(bot.client.clone(), &link)
-            .await
-            .map_err(|e| format!("resolve: {e}"))?;
+        let source = TelegramSource::resolve_with_request_size(
+            bot.client.clone(),
+            &link,
+            config.request_size_bytes(),
+        )
+        .await
+        .map_err(|e| format!("resolve: {e}"))?;
         if meta.is_none() {
             filename = source.file_name.clone();
             meta = Some(FileMeta {
                 unique_id: source.meta_unique_id(),
                 size: source.size,
-                chunk_size: config.chunk_size_bytes().min(512 * 1024),
+                chunk_size: config.chunk_size_bytes(),
             });
         }
-        sources.push(std::sync::Arc::new(source));
+        sources.push(Arc::new(source));
     }
     let meta = meta.ok_or("no sources")?;
-    send_event(UiEvent::Meta(id, meta.size, sources.len()));
+    for source in &sources {
+        verify_access(source.as_ref(), meta.size)
+            .await
+            .map_err(|e| format!("access: {e}"))?;
+    }
+    manager
+        .transition(DownloadState::Planning)
+        .map_err(|e| e.to_string())?;
+    let _ = tx.send(UiEvent::Meta(
+        id,
+        meta.size,
+        (0..sources.len())
+            .map(|i| format!("bot {}", i + 1))
+            .collect(),
+    ));
 
-    let (progress_tx, mut progress_rx) =
-        tokio_mpsc::unbounded_channel::<tgdl_core::ProgressUpdate>();
-    runtime().spawn(async move {
-        while let Some(update) = progress_rx.recv().await {
-            send_event(UiEvent::Progress(id, update));
+    let (ptx, mut prx) = mpsc::unbounded_channel::<ProgressUpdate>();
+    let forward = tx.clone();
+    tokio::spawn(async move {
+        while let Some(update) = prx.recv().await {
+            let _ = forward.send(UiEvent::Progress(id, update));
         }
     });
-    let options = SchedulerOptions {
-        slots_per_bot: config.download.slots_per_bot.max(1),
-        max_attempts: config.download.max_attempts_per_chunk.max(1),
-        progress_tx: Some(progress_tx),
-        ..Default::default()
-    };
-    let out_dir = if out.trim().is_empty() {
+
+    let out_dir = if out.is_empty() {
         config.download.output_dir.clone()
     } else {
         out
@@ -235,78 +634,616 @@ async fn run_download(config: Config, link: String, out: String, id: usize) -> R
         .await
         .map_err(|e| e.to_string())?;
     let part = std::path::Path::new(&out_dir).join(format!("{filename}.part"));
+    let final_path = std::path::Path::new(&out_dir).join(&filename);
     let plan = DownloadPlan::new(meta.clone());
+    let options = SchedulerOptions {
+        slots_per_bot: config.download.slots_per_bot.max(1),
+        max_attempts: config.download.max_attempts_per_chunk.max(1),
+        max_global_concurrency: config.download.max_global_concurrency.max(1),
+        progress_tx: Some(ptx),
+        recovery_path: Some(part.with_extension("state")),
+        ..Default::default()
+    };
+    manager
+        .transition(DownloadState::Downloading)
+        .map_err(|e| e.to_string())?;
     let stats = Scheduler::run(sources, &plan, &part, None, options)
         .await
         .map_err(|e| format!("download: {e}"))?;
-    verify::verify_size(&part, meta.size).map_err(|e| e.to_string())?;
-    let final_path = std::path::Path::new(&out_dir).join(&filename);
-    tokio::fs::rename(&part, &final_path)
+    manager.stats = Some(stats);
+    manager
+        .finish(&part, &final_path, meta.size)
         .await
-        .map_err(|e| e.to_string())?;
-    send_event(UiEvent::Done(id, final_path.to_string_lossy().to_string()));
-    let _ = stats;
-    Ok(())
+        .map_err(|e| format!("verify: {e}"))?;
+    Ok(final_path.to_string_lossy().to_string())
 }
 
-async fn spawn_listener(config: Config) {
-    let Some(chat_id) = config.chat.chat_id else {
-        return;
-    };
-    let mut pool = match BotPool::from_config(&config).await {
-        Ok(pool) => pool,
-        Err(e) => {
-            send_event(UiEvent::Notice(format!("listener sign-in: {e}")));
-            return;
-        }
-    };
-    let Some(updates) = pool.take_updates(0) else {
-        send_event(UiEvent::Notice("listener updates unavailable".into()));
-        return;
-    };
-    let Some(client) = pool.first().map(|bot| bot.client.clone()) else {
-        send_event(UiEvent::Notice("no bots configured".into()));
-        return;
-    };
-    if let Err(e) = listener::listen(client, updates, chat_id, event_bundle_sender()).await {
-        send_event(UiEvent::Notice(format!("listener: {e}")));
+impl Render for AppView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bg = rgb(0x0b0d14);
+        let surface = rgb(0x11141c);
+        let card = rgb(0x161a24);
+        let raised = rgb(0x1a1e28);
+        let border = rgb(0x232836);
+        let muted = rgb(0x8b93a6);
+        let text = rgb(0xeef0f5);
+        let secondary = rgb(0xa3a9b8);
+        let accent = rgb(0x5aa9e6);
+        let chat_linked = self.config.chat.chat_id.is_some();
+        let bot_count = self.bot_token_inputs.len();
+        let chat_title = self
+            .config
+            .chat
+            .title
+            .clone()
+            .unwrap_or_else(|| "Chat".to_string());
+        let chat_meta = match self.config.chat.chat_id {
+            Some(_) => format!("{chat_title} · {bot_count} bot(s) in chat"),
+            None => format!("No chat linked · {bot_count} bot(s) ready"),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(bg)
+            .text_color(text)
+            .child(
+                h_flex()
+                    .h(px(32.))
+                    .flex_shrink_0()
+                    .bg(rgb(0x10131b))
+                    .px_3()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .items_center()
+                            .gap_2()
+                            .window_control_area(WindowControlArea::Drag)
+                            .child(
+                                div()
+                                    .size(px(20.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(0x1b2b3d))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(accent)
+                                    .child(Icon::default().data(PAPER_PLANE_SVG).size(px(12.))),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(text)
+                                    .child("TG Download Manager"),
+                            ),
+                    )
+                    .child(
+                        Button::new("settings-gear")
+                            .icon(Icon::default().data(SETTINGS_SVG).size(px(14.)))
+                            .ghost()
+                            .xsmall()
+                            .text_color(text)
+                            .accessibility_label("Settings")
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.show_settings = true;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("window-minimize")
+                            .icon(Icon::default().data(WINDOW_MINIMIZE_SVG).size(px(14.)))
+                            .ghost()
+                            .xsmall()
+                            .text_color(text)
+                            .accessibility_label("Minimize")
+                            .on_click(cx.listener(|_, _, window, cx| {
+                                window.minimize_window();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("window-zoom")
+                            .icon(
+                                Icon::default()
+                                    .data(if window.is_maximized() {
+                                        WINDOW_RESTORE_SVG
+                                    } else {
+                                        WINDOW_MAXIMIZE_SVG
+                                    })
+                                    .size(px(14.)),
+                            )
+                            .ghost()
+                            .xsmall()
+                            .text_color(text)
+                            .accessibility_label(if window.is_maximized() {
+                                "Restore"
+                            } else {
+                                "Maximize"
+                            })
+                            .on_click(cx.listener(|_, _, window, cx| {
+                                window.zoom_window();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("window-close")
+                            .icon(Icon::default().data(WINDOW_CLOSE_SVG).size(px(14.)))
+                            .ghost()
+                            .xsmall()
+                            .text_color(text)
+                            .accessibility_label("Close")
+                            .on_click(cx.listener(|_, _, window, _cx| {
+                                window.remove_window();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .h(px(48.))
+                    .flex_shrink_0()
+                    .px_4()
+                    .gap_2()
+                    .bg(surface)
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .id("select")
+                            .h(px(32.))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded(px(8.))
+                            .bg(raised)
+                            .border_1()
+                            .border_color(border)
+                            .text_sm()
+                            .text_color(secondary)
+                            .child(Icon::default().data(CHEVRON_DOWN_SVG).xsmall())
+                            .on_click(cx.listener(|_this, _, _window, cx| cx.notify())),
+                    )
+                    .child(
+                        div()
+                            .id("newest")
+                            .h(px(32.))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded(px(8.))
+                            .bg(raised)
+                            .border_1()
+                            .border_color(border)
+                            .text_sm()
+                            .text_color(secondary)
+                            .child("Newest")
+                            .child(Icon::default().data(CHEVRON_DOWN_SVG).xsmall())
+                            .on_click(cx.listener(|_this, _, _window, cx| cx.notify())),
+                    )
+                    .child(
+                        div()
+                            .id("allmedia")
+                            .h(px(32.))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded(px(8.))
+                            .bg(raised)
+                            .border_1()
+                            .border_color(border)
+                            .text_sm()
+                            .text_color(secondary)
+                            .child("All media")
+                            .child(Icon::default().data(CHEVRON_DOWN_SVG).xsmall())
+                            .on_click(cx.listener(|_this, _, _window, cx| cx.notify())),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .w(px(232.))
+                            .h(px(32.))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .rounded(px(8.))
+                            .bg(raised)
+                            .border_1()
+                            .border_color(border)
+                            .child(Input::new(&self.search_input).appearance(false).text_sm()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .px_4()
+                    .pb_4()
+                    .pt_3()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .h(px(64.))
+                            .flex_shrink_0()
+                            .px_4()
+                            .gap_3()
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(border)
+                            .bg(card)
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(8.))
+                                    .h(px(8.))
+                                    .rounded(px(4.))
+                                    .bg(if chat_linked { accent } else { muted }),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(text)
+                                            .child(chat_title.clone()),
+                                    )
+                                    .child(
+                                        div().text_xs().text_color(muted).child(chat_meta.clone()),
+                                    ),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(self.status.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .rounded(px(16.))
+                            .border_1()
+                            .border_color(border)
+                            .bg(surface)
+                            .child(
+                                div()
+                                    .h(px(64.))
+                                    .flex_shrink_0()
+                                    .px_4()
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .gap_1()
+                                    .border_b_1()
+                                    .border_color(border)
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(text)
+                                            .child("Media queue"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Posts in your linked chat appear here"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .p_3()
+                                    .gap_2()
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_y_scrollbar()
+                                    .when(self.downloads.is_empty(), |this| {
+                                        this.items_center().justify_center().child(
+                                            v_flex()
+                                                .w(px(424.))
+                                                .p_8()
+                                                .gap_3()
+                                                .rounded(px(16.))
+                                                .border_1()
+                                                .border_color(border)
+                                                .bg(card)
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .size(px(48.))
+                                                        .rounded(px(14.))
+                                                        .bg(rgb(0x1b2b3d))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_color(accent)
+                                                        .child(
+                                                            Icon::default()
+                                                                .data(PAPER_PLANE_SVG)
+                                                                .size(px(24.)),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_lg()
+                                                        .font_medium()
+                                                        .text_color(text)
+                                                        .child("Waiting for media"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .text_color(secondary)
+                                                        .child(
+                                                            "Send a photo, video, or file to the linked chat. Every bot in the chat can add it to this queue.",
+                                                        ),
+                                                )
+                                        )
+                                    })
+                                    .when(!self.downloads.is_empty(), |this| {
+                                        this.children(
+                                            self.downloads.iter().map(|row| self.render_row(row, cx)),
+                                        )
+                                    }),
+                            ),
+                    ),
+            )
+            .when(self.show_settings, |this| {
+                this.child(self.render_settings(window, cx))
+            })
     }
-    drop(pool);
 }
-
-fn event_bundle_sender() -> tokio_mpsc::UnboundedSender<QueuedFile> {
-    let (tx, mut rx) = tokio_mpsc::unbounded_channel::<QueuedFile>();
-    runtime().spawn(async move {
-        while let Some(file) = rx.recv().await {
-            send_event(UiEvent::Queued(file));
-        }
-    });
-    tx
-}
-
-async fn spawn_setup_chat(config: Config) {
-    let pool = match BotPool::from_config(&config).await {
-        Ok(pool) => pool,
-        Err(e) => {
-            send_event(UiEvent::Notice(format!("setup: {e}")));
-            return;
-        }
-    };
-    let Some(client) = pool.first().map(|bot| bot.client.clone()) else {
-        send_event(UiEvent::Notice("no bots configured".into()));
-        return;
-    };
-    match ensure_chat(&client, &config).await {
-        Ok(chat) => {
-            if let Err(e) = add_bots(&client, chat, &config).await {
-                send_event(UiEvent::Notice(format!("add bots: {e}")));
-                return;
-            }
-            send_event(UiEvent::ChatReady(chat.id, chat.access_hash));
-        }
-        Err(e) => send_event(UiEvent::Notice(format!("create chat: {e}"))),
+impl AppView {
+    fn render_row(&self, row: &DownloadRow, cx: &Context<Self>) -> impl IntoElement {
+        let pct = row.progress();
+        let status_text = match row.status {
+            Status::Downloading => "Downloading",
+            Status::Completed => "Completed",
+            Status::Failed => "Failed",
+        };
+        let status_color = match row.status {
+            Status::Completed => rgb(0x4cc38a),
+            Status::Failed => rgb(0xe5484d),
+            Status::Downloading => rgb(0x5aa9e6),
+        };
+        let row_id = row.id;
+        let remove = row.id;
+        v_flex()
+            .p_4()
+            .gap_3()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgb(0x232836))
+            .bg(rgb(0x161a24))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_medium()
+                            .text_color(rgb(0xeef0f5))
+                            .child(row.name.clone()),
+                    )
+                    .child(div().flex_1())
+                    .child(div().text_xs().text_color(status_color).child(status_text)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .truncate()
+                    .text_color(rgb(0x8b93a6))
+                    .child(row.url.clone()),
+            )
+            .child(
+                Progress::new(("progress", row_id))
+                    .value(pct)
+                    .color(status_color),
+            )
+            .child(
+                h_flex()
+                    .gap_4()
+                    .text_xs()
+                    .text_color(rgb(0x8b93a6))
+                    .child(format!(
+                        "{} / {}",
+                        format_bytes(row.downloaded),
+                        format_bytes(row.size)
+                    ))
+                    .child(format!("{:.1} MiB/s", row.speed / 1024.0 / 1024.0))
+                    .child(div().flex_1())
+                    .child(
+                        Button::new(("remove", remove))
+                            .ghost()
+                            .xsmall()
+                            .label("Remove")
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.remove_selected(remove, cx);
+                            })),
+                    ),
+            )
     }
-    drop(pool);
+
+    fn render_settings(&self, _window: &mut Window, cx: &Context<Self>) -> impl IntoElement {
+        let muted = rgb(0x8b93a6);
+        let text = rgb(0xeef0f5);
+        let border = rgb(0x232836);
+        let field = |label: String, input: Entity<InputState>| {
+            v_flex()
+                .gap_1()
+                .child(div().text_xs().text_color(muted).child(label))
+                .child(Input::new(&input))
+        };
+        let section = |title: &'static str| div().text_xs().text_color(muted).child(title);
+        let mut bot_fields: Vec<gpui_kit::AnyElement> = Vec::new();
+        for (i, token) in self.bot_token_inputs.iter().enumerate() {
+            bot_fields.push(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(format!("Bot {} token", i + 1)),
+                            )
+                            .child(
+                                Button::new(("remove-bot", i))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Remove")
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.remove_bot(i, cx);
+                                    })),
+                            ),
+                    )
+                    .child(Input::new(token))
+                    .into_any_element(),
+            );
+        }
+        div()
+            .absolute()
+            .inset_0()
+            .bg(rgb(0x000000).opacity(0.72))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w(px(560.))
+                    .max_h(px(520.))
+                    .p_5()
+                    .gap_3()
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(rgb(0x12161f))
+                    .shadow_lg()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_medium()
+                                    .text_color(text)
+                                    .child("Settings"),
+                            )
+                            .child(
+                                Button::new("settings-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Close")
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.show_settings = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .id("settings-scroll")
+                            .gap_3()
+                            .p_1()
+                            .overflow_y_scrollbar()
+                            .child(
+                                v_flex()
+                                    .gap_3()
+                                    .child(section("Telegram"))
+                                    .child(field("API ID".into(), self.api_id_input.clone()))
+                                    .child(field("API hash".into(), self.api_hash_input.clone()))
+                                    .child(field("Chat ID".into(), self.chat_id_input.clone())),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_3()
+                                    .child(section("Downloads"))
+                                    .child(field(
+                                        "Output directory".into(),
+                                        self.output_input.clone(),
+                                    ))
+                                    .child(field(
+                                        "Logical chunk KiB".into(),
+                                        self.chunk_input.clone(),
+                                    ))
+                                    .child(field("Request KiB".into(), self.request_input.clone()))
+                                    .child(field(
+                                        "Requests per bot".into(),
+                                        self.slots_input.clone(),
+                                    ))
+                                    .child(field(
+                                        "Max concurrency".into(),
+                                        self.global_input.clone(),
+                                    ))
+                                    .child(field(
+                                        "Max attempts".into(),
+                                        self.attempts_input.clone(),
+                                    )),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_3()
+                                    .child(section("Bots"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Every bot joins the one chat configured here."),
+                                    )
+                                    .children(bot_fields)
+                                    .child(Button::new("add-bot").label("Add bot").on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.add_bot(window, cx);
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(Button::new("settings-cancel").label("Cancel").on_click(
+                                cx.listener(|this, _, _window, cx| {
+                                    this.show_settings = false;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                Button::new("settings-create")
+                                    .label("Create chat")
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.setup_chat(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("settings-save")
+                                    .primary()
+                                    .label("Save settings")
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.save_settings(cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
 }
 
 fn format_bytes(n: u64) -> String {
@@ -320,418 +1257,57 @@ fn format_bytes(n: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
-fn toolbar_button(active: bool) -> &'static str {
-    if active {
-        "height:32px;padding:0 12px;display:flex;align-items:center;gap:6px;border:1px solid #3a6b8a;border-radius:6px;background:#1d3444;color:#d8d8d8;font-size:12px;cursor:pointer;"
-    } else {
-        "height:32px;padding:0 12px;display:flex;align-items:center;gap:6px;border:1px solid #2e2e2e;border-radius:6px;background:#1c1c1c;color:#d8d8d8;font-size:12px;cursor:pointer;"
-    }
-}
-
 fn main() {
-    let cfg = dioxus::desktop::Config::default()
-        .with_menu(None)
-        .with_window(
-            dioxus::desktop::WindowBuilder::new()
-                .with_title("TG Download Manager")
-                .with_decorations(false)
-                .with_inner_size(dioxus::desktop::LogicalSize::new(1138.0, 679.0))
-                .with_min_inner_size(dioxus::desktop::LogicalSize::new(900.0, 560.0)),
+    gpui_kit::application().run(|cx: &mut App| {
+        gpui_kit::init(cx);
+        gpui_kit::component::theme::Theme::change(
+            gpui_kit::component::theme::ThemeMode::Dark,
+            None,
+            cx,
         );
-    dioxus::LaunchBuilder::desktop().with_cfg(cfg).launch(App);
-}
-
-#[component]
-fn App() -> Element {
-    let desktop = use_window();
-    let (initial_config, initial_status) = use_hook(|| match Config::load() {
-        Ok(cfg) => {
-            let status = if cfg.telegram.api_id == 0 {
-                "Open Settings to configure".to_string()
-            } else {
-                "Ready".to_string()
-            };
-            (cfg, status)
-        }
-        Err(e) => (Config::default(), format!("Config error: {e}")),
-    });
-    let mut config = use_signal(|| initial_config);
-    let mut status = use_signal(|| initial_status);
-    let defaults = {
-        let cfg = config.read();
-        (
-            cfg.telegram.api_id.to_string(),
-            cfg.telegram.api_hash.clone(),
-            cfg.download.output_dir.clone(),
-            cfg.download.chunk_size_kib.to_string(),
-            cfg.download.slots_per_bot.to_string(),
-            cfg.download.max_attempts_per_chunk.to_string(),
-            cfg.chat.title.clone(),
-            cfg.bots
-                .iter()
-                .map(|b| b.username.clone())
-                .collect::<Vec<_>>(),
-            cfg.bots.iter().map(|b| b.token.clone()).collect::<Vec<_>>(),
+        gpui_kit::component::theme::Theme::update(cx, |theme| {
+            theme.colors.foreground = rgb(0xeef0f5).into();
+            theme.colors.secondary_foreground = rgb(0xc9d0dc).into();
+            theme.colors.muted_foreground = rgb(0x8b93a6).into();
+        });
+        cx.activate(true);
+        let bounds = Bounds::centered(None, size(px(1138.0), px(679.0)), cx);
+        let mut rx_slot = None;
+        let (_, view) = gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(900.0), px(560.0))),
+                ..TitleBar::window_options()
+            },
+            cx,
+            |window, cx| {
+                force_dark_caption(window);
+                window.defer(cx, |window, _| force_dark_caption(window));
+                let (view, rx) = AppView::new(window, cx);
+                rx_slot = Some(rx);
+                cx.new(|_| view)
+            },
         )
-    };
-    let mut downloads = use_signal(Vec::new);
-    let mut show_settings = use_signal(|| false);
-    let mut listener_started = use_signal(|| false);
-    let mut next_id = use_signal(|| 1usize);
-    let mut api_id = use_signal(|| defaults.0.clone());
-    let mut api_hash = use_signal(|| defaults.1.clone());
-    let mut output = use_signal(|| defaults.2.clone());
-    let mut chunk = use_signal(|| defaults.3.clone());
-    let mut slots = use_signal(|| defaults.4.clone());
-    let mut attempts = use_signal(|| defaults.5.clone());
-    let mut chat_title = use_signal(|| defaults.6.clone());
-    let mut bot_names = use_signal(|| defaults.7.clone());
-    let mut bot_tokens = use_signal(|| defaults.8.clone());
-
-    let events = use_coroutine(move |mut rx| async move {
-        while let Some(event) = rx.next().await {
-            match event {
-                UiEvent::Progress(id, update) => {
-                    let now = Instant::now();
-                    let mut rows = downloads.write();
-                    if let Some(row) = rows.iter_mut().find(|row: &&mut DownloadRow| row.id == id) {
-                        let elapsed = now.duration_since(row.last_at).as_secs_f64().max(0.001);
-                        row.speed =
-                            update.downloaded.saturating_sub(row.last_bytes) as f64 / elapsed;
-                        row.last_bytes = update.downloaded;
-                        row.last_at = now;
-                        row.downloaded = update.downloaded;
-                        row.size = update.total;
-                        row.status = Status::Downloading;
+        .expect("open window");
+        cx.set_global(AppViews(view));
+        let rx = rx_slot.expect("event receiver");
+        cx.spawn(async move |cx| {
+            let mut rx = rx;
+            while let Some(event) = rx.recv().await {
+                cx.update(|app| match event {
+                    UiEvent::Progress(id, update) => AppView::apply_progress(app, id, update),
+                    UiEvent::Meta(id, size, bots) => AppView::apply_meta(app, id, size, bots),
+                    UiEvent::Done(id, path) => AppView::apply_done(app, id, path),
+                    UiEvent::Failed(id, err) => AppView::apply_failed(app, id, err),
+                    UiEvent::Queued(file) => AppView::apply_queued(app, file),
+                    UiEvent::ChatReady(id, access_hash) => {
+                        AppView::apply_chat_ready(app, id, access_hash)
                     }
-                }
-                UiEvent::Meta(id, size, bots) => {
-                    if let Some(row) = downloads
-                        .write()
-                        .iter_mut()
-                        .find(|row: &&mut DownloadRow| row.id == id)
-                    {
-                        row.size = size;
-                    }
-                    let _ = bots;
-                }
-                UiEvent::Done(id, path) => {
-                    if let Some(row) = downloads
-                        .write()
-                        .iter_mut()
-                        .find(|row: &&mut DownloadRow| row.id == id)
-                    {
-                        row.status = Status::Completed;
-                        row.downloaded = row.size;
-                        row.speed = 0.0;
-                        row.path = path;
-                    }
-                    status.set("Download complete".into());
-                }
-                UiEvent::Failed(id, err) => {
-                    if let Some(row) = downloads
-                        .write()
-                        .iter_mut()
-                        .find(|row: &&mut DownloadRow| row.id == id)
-                    {
-                        row.status = Status::Failed;
-                        row.speed = 0.0;
-                    }
-                    status.set(err);
-                }
-                UiEvent::Queued(file) => {
-                    let id = *next_id.read();
-                    next_id.set(id + 1);
-                    downloads.write().push(DownloadRow::new(
-                        id,
-                        file.link.clone(),
-                        Some(file.name.clone()),
-                    ));
-                    status.set(format!("Queued {}", file.name));
-                    let cfg = config.read().clone();
-                    let out = cfg.download.output_dir.clone();
-                    runtime().spawn(async move {
-                        if let Err(e) = run_download(cfg, file.link, out, id).await {
-                            send_event(UiEvent::Failed(id, e));
-                        }
-                    });
-                }
-                UiEvent::ChatReady(id, access_hash) => {
-                    let mut cfg = config.read().clone();
-                    cfg.chat.chat_id = Some(id);
-                    cfg.chat.access_hash = Some(access_hash);
-                    let bot_count = cfg.bots.len();
-                    match cfg.save() {
-                        Ok(()) => {
-                            config.set(cfg);
-                            status.set(format!("Chat ready: {id} with {bot_count} bot(s)"));
-                        }
-                        Err(e) => status.set(format!("Chat created but save failed: {e}")),
-                    }
-                }
-                UiEvent::Notice(message) => status.set(message),
-            }
-        }
-    });
-    *event_bus().write().unwrap() = Some(events.tx());
-
-    use_effect(move || {
-        if *listener_started.read() {
-            return;
-        }
-        let cfg = config.read();
-        if cfg.chat.chat_id.is_some() && cfg.chat.listen {
-            listener_started.set(true);
-            runtime().spawn(spawn_listener(cfg.clone()));
-        }
-    });
-
-    let mut save_settings = move || {
-        let mut cfg = config.read().clone();
-        cfg.telegram.api_id = api_id.read().parse().unwrap_or(0);
-        cfg.telegram.api_hash = api_hash.read().clone();
-        cfg.download.output_dir = output.read().clone();
-        cfg.download.chunk_size_kib = chunk.read().parse().unwrap_or(512);
-        cfg.download.slots_per_bot = slots.read().parse().unwrap_or(3);
-        cfg.download.max_attempts_per_chunk = attempts.read().parse().unwrap_or(6);
-        cfg.chat.title = chat_title.read().clone();
-        let names = bot_names.read().clone();
-        let tokens = bot_tokens.read().clone();
-        let bot_count = names.len().max(tokens.len());
-        cfg.bots = (0..bot_count)
-            .map(|i| BotConfig {
-                name: format!("bot{}", i + 1),
-                username: names.get(i).cloned().unwrap_or_default(),
-                token: tokens.get(i).cloned().unwrap_or_default(),
-            })
-            .collect();
-        match cfg.save() {
-            Ok(()) => {
-                config.set(cfg);
-                show_settings.set(false);
-                status.set("Settings saved to config.tgdm".into());
-            }
-            Err(e) => status.set(format!("Could not save settings: {e}")),
-        }
-    };
-
-    let mut setup_chat = move || {
-        save_settings();
-        let cfg = config.read().clone();
-        status.set("Creating chat and adding bots...".into());
-        runtime().spawn(spawn_setup_chat(cfg));
-    };
-
-    let row_elements = downloads
-        .read()
-        .iter()
-        .map(|row| {
-            let id = row.id;
-            let name = row.name.clone();
-            let url = row.url.clone();
-            let label = match row.status {
-                Status::Downloading => "Downloading",
-                Status::Completed => "Completed",
-                Status::Failed => "Failed",
-            };
-            let color = match row.status {
-                Status::Completed => "#4ade80",
-                Status::Failed => "#f87171",
-                Status::Downloading => "#58c4f6",
-            };
-            let pct = if row.size == 0 {
-                0.0
-            } else {
-                row.downloaded as f32 / row.size as f32 * 100.0
-            };
-            rsx! {
-                div {
-                    key: "{id}",
-                    style: "padding:12px;border:1px solid #2e2e2e;border-radius:8px;background:#1c1c1c;display:flex;flex-direction:column;gap:8px;",
-                    div { style: "display:flex;gap:8px;align-items:center;",
-                        div { style: "font-size:14px;font-weight:600;", "{name}" }
-                        div { style: "flex:1;" }
-                        div { style: "font-size:12px;color:{color};", "{label}" }
-                    }
-                    div { style: "font-size:12px;color:#6f6f6f;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;", "{url}" }
-                    div { style: "height:6px;border-radius:4px;background:#2a2a2a;overflow:hidden;",
-                        div { style: "height:100%;width:{pct}%;background:{color};" }
-                    }
-                    div { style: "display:flex;gap:16px;font-size:12px;color:#6f6f6f;",
-                        span { "{format_bytes(row.downloaded)} / {format_bytes(row.size)}" }
-                        span { "{row.speed / 1024.0 / 1024.0:.1} MiB/s" }
-                        div { style: "flex:1;" }
-                        button {
-                            style: "border:0;background:transparent;color:#6f6f6f;font-size:12px;cursor:pointer;",
-                            onclick: move |_| downloads.write().retain(|item| item.id != id),
-                            "Remove"
-                        }
-                    }
-                }
+                    UiEvent::ChatTitle(title) => AppView::apply_chat_title(app, title),
+                    UiEvent::Notice(message) => AppView::apply_notice(app, message),
+                });
             }
         })
-        .collect::<Vec<_>>();
-
-    let name_values = bot_names.read().clone();
-    let token_values = bot_tokens.read().clone();
-    let chat_summary = {
-        let chat_id = config
-            .read()
-            .chat
-            .chat_id
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| "not set".into());
-        format!(
-            "Chat: {chat_id} | bots: {} | all bots join this chat",
-            name_values.len()
-        )
-    };
-    let mut settings_fields = vec![
-        rsx! {
-            div { style: "padding:8px 10px;border:1px solid #2e2e2e;border-radius:6px;background:#141414;color:#6f6f6f;font-size:12px;", "{chat_summary}" }
-        },
-        rsx! { Field { label: "API ID", value: api_id.read().clone(), oninput: move |v| api_id.set(v) } },
-        rsx! { Field { label: "API hash", value: api_hash.read().clone(), oninput: move |v| api_hash.set(v) } },
-        rsx! { Field { label: "Output directory", value: output.read().clone(), oninput: move |v| output.set(v) } },
-        rsx! { Field { label: "Chunk size (KiB)", value: chunk.read().clone(), oninput: move |v| chunk.set(v) } },
-        rsx! { Field { label: "Slots per bot", value: slots.read().clone(), oninput: move |v| slots.set(v) } },
-        rsx! { Field { label: "Max attempts per chunk", value: attempts.read().clone(), oninput: move |v| attempts.set(v) } },
-        rsx! { Field { label: "Chat title", value: chat_title.read().clone(), oninput: move |v| chat_title.set(v) } },
-    ];
-    for i in 0..name_values.len() {
-        let idx = i;
-        settings_fields.push(rsx! {
-            Field {
-                label: format!("Bot {} username", i + 1),
-                value: name_values.get(i).cloned().unwrap_or_default(),
-                oninput: move |v| {
-                    if let Some(slot) = bot_names.write().get_mut(idx) {
-                        *slot = v;
-                    }
-                }
-            }
-        });
-        settings_fields.push(rsx! {
-            Field {
-                label: format!("Bot {} token", i + 1),
-                value: token_values.get(i).cloned().unwrap_or_default(),
-                oninput: move |v| {
-                    if let Some(slot) = bot_tokens.write().get_mut(idx) {
-                        *slot = v;
-                    }
-                }
-            }
-        });
-        let remove_idx = idx;
-        settings_fields.push(rsx! {
-            button {
-                style: toolbar_button(false),
-                onclick: move |_| {
-                    let mut names = bot_names.write();
-                    if remove_idx < names.len() {
-                        names.remove(remove_idx);
-                    }
-                    let mut tokens = bot_tokens.write();
-                    if remove_idx < tokens.len() {
-                        tokens.remove(remove_idx);
-                    }
-                },
-                {format!("Remove bot {}", i + 1)}
-            }
-        });
-    }
-    settings_fields.push(rsx! {
-        button {
-            style: toolbar_button(false),
-            onclick: move |_| {
-                bot_names.write().push(String::new());
-                bot_tokens.write().push(String::new());
-            },
-            "+ Add bot"
-        }
+        .detach();
     });
-
-    let drag_desktop = desktop.clone();
-    let minimize_desktop = desktop.clone();
-    let maximize_desktop = desktop.clone();
-    let close_desktop = desktop.clone();
-    rsx! {
-        div { style: "width:100vw;height:100vh;display:flex;flex-direction:column;background:#151515;box-sizing:border-box;overflow:hidden;",
-            style { "body {{ margin:0; background:#151515; color:#d8d8d8; font-family:'Segoe UI',sans-serif; }} .titlebar-button {{ -webkit-app-region:no-drag; width:46px; height:32px; border:0; background:transparent; color:#d8d8d8; font-size:12px; display:flex; align-items:center; justify-content:center; cursor:default; }} .titlebar-button:hover {{ background:#2e2e2e; }} .titlebar-close:hover {{ background:#c42b1c; color:#ffffff; }}" }
-            div {
-                style: "-webkit-app-region:drag; height:32px; flex-shrink:0; display:flex; align-items:center; gap:8px; padding:0 0 0 12px; background:#202020; border-bottom:1px solid #2b2b2b; user-select:none;",
-                onmousedown: move |_| drag_desktop.drag(),
-                div { style: "width:14px;height:14px;border-radius:3px;background:#58c4f6;display:flex;align-items:center;justify-content:center;color:#001018;font-size:9px;font-weight:700;", "X" }
-                div { style: "font-size:12px;color:#e6e6e6;", "TG Download Manager" }
-                div { style: "flex:1;" }
-                button {
-                    class: "titlebar-button",
-                    onmousedown: |evt| evt.stop_propagation(),
-                    onclick: move |_| show_settings.set(true),
-                    title: "Settings",
-                    GearIcon {}
-                }
-                button {
-                    class: "titlebar-button",
-                    onmousedown: |evt| evt.stop_propagation(),
-                    onclick: move |_| minimize_desktop.window.set_minimized(true),
-                    MinimizeIcon {}
-                }
-                button {
-                    class: "titlebar-button",
-                    onmousedown: |evt| evt.stop_propagation(),
-                    onclick: move |_| maximize_desktop.toggle_maximized(),
-                    MaximizeIcon {}
-                }
-                button {
-                    class: "titlebar-button titlebar-close",
-                    onmousedown: |evt| evt.stop_propagation(),
-                    onclick: move |_| close_desktop.close(),
-                    CloseIcon {}
-                }
-            }
-            div { style: "height:44px;flex-shrink:0;display:flex;align-items:center;gap:8px;padding:0 12px;",
-                button { style: toolbar_button(false), onclick: move |_| {}, ChevronDown {} }
-                button { style: toolbar_button(false), onclick: move |_| {}, "Newest", ChevronDown {} }
-                button { style: toolbar_button(false), onclick: move |_| {}, "All files", ChevronDown {} }
-                div { style: "flex:1;" }
-                input {
-                    style: "width:230px;height:32px;padding:0 10px;border:1px solid #2e2e2e;border-radius:6px;background:#1c1c1c;color:#d8d8d8;box-sizing:border-box;outline:none;",
-                    placeholder: "Search in downloads...",
-                }
-                button { style: toolbar_button(false), onclick: move |_| {}, "=" }
-            }
-            div { style: "flex:1;min-height:0;margin:0 12px 4px 12px;border:1px solid #2e2e2e;border-radius:8px;padding:8px;display:flex;flex-direction:column;gap:8px;overflow:auto;",
-                {row_elements.into_iter()}
-            }
-            div { style: "height:36px;flex-shrink:0;display:flex;align-items:center;gap:8px;padding:0 12px;background:#1a1a1a;border-top:1px solid #2e2e2e;font-size:12px;color:#6f6f6f;",
-                span { style: "padding:2px 8px;border:1px solid #3a3a3a;border-radius:4px;background:#222222;color:#6f6f6f;", "OFF" }
-                span { style: "padding:2px 8px;border:1px solid #3a3a3a;border-radius:4px;background:#222222;color:#6f6f6f;", "OFF" }
-                span { "▼ 0 B/s   ▲ 0 B/s" }
-                span { style: "padding:2px 8px;border:1px solid #3a3a3a;border-radius:4px;background:#222222;color:#4ade80;", "HIGH" }
-                span { style: "color:#6f6f6f;", "{status}" }
-                div { style: "flex:1;" }
-                span { style: "padding:3px 10px;border:1px solid #2f6b4a;border-radius:5px;background:#183024;color:#4ade80;", "o Support the project" }
-            }
-            if show_settings() {
-                div { style: "position:absolute;inset:0;background:rgba(0,0,0,0.45);display:flex;align-items:center;justify-content:center;",
-                    div { style: "width:600px;max-height:600px;padding:20px;border:1px solid #2e2e2e;border-radius:10px;background:#1c1c1c;display:flex;flex-direction:column;gap:12px;box-shadow:0 12px 40px rgba(0,0,0,0.5);",
-                        div { style: "font-size:18px;font-weight:600;", "Settings" }
-                        div { style: "display:flex;flex-direction:column;gap:10px;overflow:auto;max-height:450px;padding-right:4px;",
-                            {settings_fields.into_iter()}
-                        }
-                        div { style: "display:flex;justify-content:flex-end;gap:8px;",
-                            button { style: toolbar_button(false), onclick: move |_| show_settings.set(false), "Cancel" }
-                            button { style: toolbar_button(false), onclick: move |_| setup_chat(), "Create/Connect chat" }
-                            button {
-                                style: "height:32px;padding:0 16px;border:0;border-radius:6px;background:#58c4f6;color:#001018;font-size:12px;font-weight:600;cursor:pointer;",
-                                onclick: move |_| save_settings(),
-                                "Save"
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
