@@ -149,6 +149,7 @@ struct DownloadRow {
     last_at: Instant,
     speed_samples: VecDeque<(Instant, u64)>,
     added_at: SharedString,
+    completed_at: Option<SharedString>,
     path: SharedString,
     paused: bool,
     pause_tx: Option<tokio::sync::watch::Sender<bool>>,
@@ -176,6 +177,7 @@ impl DownloadRow {
             last_at: now,
             speed_samples: std::collections::VecDeque::from([(now, 0u64)]),
             added_at: added_at_label().into(),
+            completed_at: None,
             path: "".into(),
             paused: false,
             pause_tx: None,
@@ -366,6 +368,7 @@ impl AppView {
                 row.downloaded = row.size;
                 row.speed = 0.0;
                 row.path = path.into();
+                row.completed_at = Some(added_at_label().into());
             }
             view.status = "Download complete".into();
             cx.notify();
@@ -1219,12 +1222,6 @@ impl Render for AppView {
 impl AppView {
     fn render_row(&self, row: &DownloadRow, cx: &Context<Self>) -> impl IntoElement {
         let row_id = row.id;
-        let status_text = match row.status {
-            Status::Downloading => "Downloading",
-            Status::Paused => "Paused",
-            Status::Completed => "Completed",
-            Status::Failed => "Failed",
-        };
         let status_color = match row.status {
             Status::Completed => rgb(0x4a9fe0),
             Status::Failed => rgb(0xe5484d),
@@ -1243,13 +1240,88 @@ impl AppView {
         };
         let toggle_icon = if row.paused { PLAY_SVG } else { PAUSE_SVG };
         let can_toggle = matches!(row.status, Status::Downloading | Status::Paused);
+        let progress_pct = if row.size > 0 {
+            ((row.downloaded.min(row.size) as f64 / row.size as f64) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let progress_label = format!(
+            "{}%  {} / {}",
+            progress_pct.round() as u64,
+            format_size(row.downloaded.min(row.size.max(row.downloaded))),
+            if row.size > 0 {
+                format_size(row.size)
+            } else {
+                "--".to_string()
+            }
+        );
+        let eta_text =
+            if row.status == Status::Downloading && row.speed > 1.0 && row.size > row.downloaded {
+                format_eta((row.size - row.downloaded) as f64 / row.speed)
+            } else if row.status == Status::Paused {
+                "Paused".to_string()
+            } else if row.status == Status::Failed {
+                "Failed".to_string()
+            } else if row.status == Status::Completed {
+                row.completed_at
+                    .clone()
+                    .unwrap_or_else(|| row.added_at.clone())
+                    .to_string()
+            } else {
+                "--".to_string()
+            };
+        let status_or_progress: gpui_kit::AnyElement = if row.status == Status::Completed {
+            div()
+                .w(px(200.))
+                .flex_shrink_0()
+                .text_sm()
+                .text_color(status_color)
+                .child("Complete")
+                .into_any_element()
+        } else if matches!(row.status, Status::Downloading | Status::Paused) {
+            let bar_fill =
+                (200.0 * progress_pct / 100.0).max(if progress_pct > 0.0 { 2.0 } else { 0.0 });
+            v_flex()
+                .w(px(200.))
+                .flex_shrink_0()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(6.))
+                        .rounded(px(3.))
+                        .bg(rgb(0x2a3140))
+                        .child(div().h_full().w(px(bar_fill as f32)).rounded(px(3.)).bg(
+                            if row.paused {
+                                rgb(0xf0b429)
+                            } else {
+                                rgb(0x4a9fe0)
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x8b93a6))
+                        .child(progress_label),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .w(px(200.))
+                .flex_shrink_0()
+                .text_sm()
+                .text_color(status_color)
+                .child("Failed")
+                .into_any_element()
+        };
 
         h_flex()
             .w_full()
-            .h(px(40.))
+            .h(px(44.))
             .flex_shrink_0()
             .items_center()
-            .gap_3()
+            .gap_2()
             .px_3()
             .border_b_1()
             .border_color(rgb(0x1c202b))
@@ -1294,7 +1366,8 @@ impl AppView {
             )
             .child(
                 div()
-                    .flex_1()
+                    .w(px(260.))
+                    .flex_shrink_0()
                     .min_w_0()
                     .truncate()
                     .text_sm()
@@ -1303,21 +1376,14 @@ impl AppView {
             )
             .child(
                 div()
-                    .w(px(78.))
+                    .w(px(72.))
                     .flex_shrink_0()
                     .text_right()
                     .text_sm()
                     .text_color(rgb(0xb7bdc9))
                     .child(size_text),
             )
-            .child(
-                div()
-                    .w(px(96.))
-                    .flex_shrink_0()
-                    .text_sm()
-                    .text_color(status_color)
-                    .child(status_text),
-            )
+            .child(status_or_progress)
             .child(
                 div()
                     .w(px(18.))
@@ -1337,12 +1403,12 @@ impl AppView {
             )
             .child(
                 div()
-                    .w(px(120.))
-                    .flex_shrink_0()
+                    .flex_1()
+                    .min_w(px(100.))
                     .text_right()
                     .text_sm()
                     .text_color(rgb(0xb7bdc9))
-                    .child(row.added_at.clone()),
+                    .child(eta_text),
             )
     }
 
@@ -1535,6 +1601,23 @@ fn format_speed(bytes_per_sec: f64) -> String {
         "0 B/s".to_string()
     } else {
         format!("{}/s", format_size(bytes_per_sec as u64))
+    }
+}
+
+fn format_eta(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return "--".to_string();
+    }
+    let secs = seconds.round() as u64;
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m left")
+    } else if m > 0 {
+        format!("{m}m {s:02}s left")
+    } else {
+        format!("{s}s left")
     }
 }
 
