@@ -54,19 +54,32 @@ pub(super) async fn run(
             worker.id,
         );
         tokio::pin!(fetch_fut);
-        let pause_fut = shared.wait_while_paused();
-        tokio::pin!(pause_fut);
-        let fetched = tokio::select! {
-            res = &mut fetch_fut => res,
-            resumed = &mut pause_fut => {
-                if !resumed || shared.is_cancelled() {
-                    worker.stats.finish(0, started.elapsed());
-                    break;
-                }
+        let fetched = if let Some(pause_rx) = &shared.pause {
+            let mut pause_rx = pause_rx.clone();
+            if *pause_rx.borrow() {
                 worker.stats.finish(0, started.elapsed());
                 let _ = shared.queue.retry(chunk_idx, assignment_generation);
+                if !shared.wait_while_paused().await {
+                    break;
+                }
                 continue;
             }
+            tokio::select! {
+                res = &mut fetch_fut => res,
+                changed = pause_rx.changed() => {
+                    if changed.is_ok() && *pause_rx.borrow() {
+                        worker.stats.finish(0, started.elapsed());
+                        let _ = shared.queue.retry(chunk_idx, assignment_generation);
+                        if !shared.wait_while_paused().await {
+                            break;
+                        }
+                        continue;
+                    }
+                    fetch_fut.await
+                }
+            }
+        } else {
+            fetch_fut.await
         };
         let elapsed = started.elapsed();
         match fetched {
