@@ -44,7 +44,7 @@ pub(super) async fn run(
         };
         let chunk = shared.plan.chunks[chunk_idx];
         let started = Instant::now();
-        let fetched = fetch_chunk(
+        let fetch_fut = fetch_chunk(
             worker.source.as_ref(),
             &planner,
             chunk_idx,
@@ -52,8 +52,22 @@ pub(super) async fn run(
             &shared.verifier,
             &shared,
             worker.id,
-        )
-        .await;
+        );
+        tokio::pin!(fetch_fut);
+        let pause_fut = shared.wait_while_paused();
+        tokio::pin!(pause_fut);
+        let fetched = tokio::select! {
+            res = &mut fetch_fut => res,
+            resumed = &mut pause_fut => {
+                if !resumed || shared.is_cancelled() {
+                    worker.stats.finish(0, started.elapsed());
+                    break;
+                }
+                worker.stats.finish(0, started.elapsed());
+                let _ = shared.queue.retry(chunk_idx, assignment_generation);
+                continue;
+            }
+        };
         let elapsed = started.elapsed();
         match fetched {
             Ok(bytes) => {
