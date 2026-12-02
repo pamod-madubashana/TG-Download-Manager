@@ -1229,7 +1229,11 @@ impl AppView {
             Status::Downloading => rgb(0x5aa9e6),
         };
         let size_text = if row.size > 0 {
-            format_size(row.size)
+            format!(
+                "{}/{}",
+                format_size(row.downloaded.min(row.size)),
+                format_size(row.size)
+            )
         } else {
             format_size(row.downloaded)
         };
@@ -1245,16 +1249,7 @@ impl AppView {
         } else {
             0.0
         };
-        let progress_label = format!(
-            "{}%  {} / {}",
-            progress_pct.round() as u64,
-            format_size(row.downloaded.min(row.size.max(row.downloaded))),
-            if row.size > 0 {
-                format_size(row.size)
-            } else {
-                "--".to_string()
-            }
-        );
+        let progress_label = format!("{}%", progress_pct.round() as u64);
         let eta_text =
             if row.status == Status::Downloading && row.speed > 1.0 && row.size > row.downloaded {
                 format_eta((row.size - row.downloaded) as f64 / row.speed)
@@ -1280,14 +1275,15 @@ impl AppView {
                 .into_any_element()
         } else if matches!(row.status, Status::Downloading | Status::Paused) {
             let bar_fill =
-                (200.0 * progress_pct / 100.0).max(if progress_pct > 0.0 { 2.0 } else { 0.0 });
-            v_flex()
-                .w(px(200.))
+                (150.0 * progress_pct / 100.0).max(if progress_pct > 0.0 { 2.0 } else { 0.0 });
+            h_flex()
+                .w(px(210.))
                 .flex_shrink_0()
-                .gap(px(4.))
+                .items_center()
+                .gap_2()
                 .child(
                     div()
-                        .w_full()
+                        .flex_1()
                         .h(px(6.))
                         .rounded(px(3.))
                         .bg(rgb(0x2a3140))
@@ -1301,6 +1297,9 @@ impl AppView {
                 )
                 .child(
                     div()
+                        .w(px(36.))
+                        .flex_shrink_0()
+                        .text_right()
                         .text_xs()
                         .text_color(rgb(0x8b93a6))
                         .child(progress_label),
