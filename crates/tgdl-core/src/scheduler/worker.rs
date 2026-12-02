@@ -44,14 +44,43 @@ pub(super) async fn run(
         };
         let chunk = shared.plan.chunks[chunk_idx];
         let started = Instant::now();
-        let fetched = fetch_chunk(
+        let fetch_fut = fetch_chunk(
             worker.source.as_ref(),
             &planner,
             chunk_idx,
             chunk,
             &shared.verifier,
-        )
-        .await;
+            &shared,
+            worker.id,
+        );
+        tokio::pin!(fetch_fut);
+        let fetched = if let Some(pause_rx) = &shared.pause {
+            let mut pause_rx = pause_rx.clone();
+            if *pause_rx.borrow() {
+                worker.stats.finish(0, started.elapsed());
+                let _ = shared.queue.retry(chunk_idx, assignment_generation);
+                if !shared.wait_while_paused().await {
+                    break;
+                }
+                continue;
+            }
+            tokio::select! {
+                res = &mut fetch_fut => res,
+                changed = pause_rx.changed() => {
+                    if changed.is_ok() && *pause_rx.borrow() {
+                        worker.stats.finish(0, started.elapsed());
+                        let _ = shared.queue.retry(chunk_idx, assignment_generation);
+                        if !shared.wait_while_paused().await {
+                            break;
+                        }
+                        continue;
+                    }
+                    fetch_fut.await
+                }
+            }
+        } else {
+            fetch_fut.await
+        };
         let elapsed = started.elapsed();
         match fetched {
             Ok(bytes) => {
@@ -153,36 +182,59 @@ async fn fetch_chunk(
     chunk_idx: usize,
     chunk: ChunkRange,
     verifier: &ChunkVerifier,
+    shared: &Shared,
+    worker_idx: usize,
 ) -> Result<Bytes, FetchError> {
     let parts = planner.request_parts(chunk_idx as u64, chunk);
     let mut assembled = BytesMut::with_capacity(chunk.length as usize);
-    for part in parts {
-        let bytes = source
-            .fetch(ChunkRange {
-                offset: part.offset,
-                length: part.length,
-            })
-            .await?;
-        let part_verifier = ChunkVerifier::new(part.length);
-        let active = if verifier.expected_length == part.length {
-            verifier
-        } else {
-            &part_verifier
-        };
-        if let Err(error) = active.verify(&bytes) {
-            tracing::warn!(
-                chunk_idx,
-                offset = part.offset,
-                expected = part.length,
-                actual = bytes.len(),
-                error = %error,
-                "scheduler: part verification failed"
-            );
-            return Err(FetchError::Transient(error.to_string()));
+    let mut added: u64 = 0;
+    let result = async {
+        for part in parts {
+            let bytes = source
+                .fetch(ChunkRange {
+                    offset: part.offset,
+                    length: part.length,
+                })
+                .await?;
+            let part_verifier = ChunkVerifier::new(part.length);
+            let active = if verifier.expected_length == part.length {
+                verifier
+            } else {
+                &part_verifier
+            };
+            if let Err(error) = active.verify(&bytes) {
+                tracing::warn!(
+                    chunk_idx,
+                    offset = part.offset,
+                    expected = part.length,
+                    actual = bytes.len(),
+                    error = %error,
+                    "scheduler: part verification failed"
+                );
+                return Err(FetchError::Transient(error.to_string()));
+            }
+            let n = bytes.len() as u64;
+            shared.progress.add_for(worker_idx, n);
+            added += n;
+            if let Some(progress_tx) = &shared.progress_tx {
+                let per_source = (0..shared.progress.source_count())
+                    .map(|s| shared.progress.source_bytes(s))
+                    .collect();
+                let _ = progress_tx.send(super::ProgressUpdate {
+                    downloaded: shared.progress.downloaded(),
+                    total: shared.plan.meta.size,
+                    per_source,
+                });
+            }
+            assembled.extend_from_slice(&bytes);
         }
-        assembled.extend_from_slice(&bytes);
+        Ok(assembled.freeze())
     }
-    Ok(assembled.freeze())
+    .await;
+    if result.is_err() && added > 0 {
+        shared.progress.sub_for(worker_idx, added);
+    }
+    result
 }
 
 async fn sleep_or_cancel(delay: Duration, shared: &Shared) {

@@ -129,6 +129,8 @@ fn runtime() -> tokio::runtime::Handle {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
+    Queued,
+    Resolving,
     Downloading,
     Paused,
     Completed,
@@ -149,6 +151,7 @@ struct DownloadRow {
     last_at: Instant,
     speed_samples: VecDeque<(Instant, u64)>,
     added_at: SharedString,
+    completed_at: Option<SharedString>,
     path: SharedString,
     paused: bool,
     pause_tx: Option<tokio::sync::watch::Sender<bool>>,
@@ -170,12 +173,13 @@ impl DownloadRow {
             size: 0,
             downloaded: 0,
             speed: 0.0,
-            status: Status::Downloading,
+            status: Status::Queued,
             per_source: Vec::new(),
             last_bytes: 0,
             last_at: now,
             speed_samples: std::collections::VecDeque::from([(now, 0u64)]),
             added_at: added_at_label().into(),
+            completed_at: None,
             path: "".into(),
             paused: false,
             pause_tx: None,
@@ -330,35 +334,13 @@ impl AppView {
                 let now = Instant::now();
                 row.speed_samples.push_back((now, update.downloaded));
                 while row.speed_samples.front().is_some_and(|(t, _)| {
-                    now.duration_since(*t) > std::time::Duration::from_secs(2)
+                    now.duration_since(*t) > std::time::Duration::from_secs(6)
                 }) {
                     row.speed_samples.pop_front();
                 }
-                let inst_speed = match (
-                    row.speed_samples.front().copied(),
-                    row.speed_samples.back().copied(),
-                ) {
-                    (Some((t0, b0)), Some((t1, b1))) if t1 > t0 && b1 >= b0 => {
-                        (b1 - b0) as f64 / t1.duration_since(t0).as_secs_f64()
-                    }
-                    _ => 0.0,
-                };
-                let delta = update.downloaded.saturating_sub(row.last_bytes);
-                if delta > 0 {
+                if update.downloaded > row.last_bytes {
                     row.last_bytes = update.downloaded;
                     row.last_at = now;
-                    row.speed = if row.speed <= 0.0 {
-                        inst_speed
-                    } else {
-                        row.speed * 0.65 + inst_speed * 0.35
-                    };
-                } else if now.duration_since(row.last_at).as_secs_f64() >= 1.5 {
-                    row.speed *= 0.55;
-                    if row.speed < 1024.0 {
-                        row.speed = 0.0;
-                    }
-                } else {
-                    row.speed = row.speed * 0.85 + inst_speed * 0.15;
                 }
                 row.downloaded = update.downloaded;
                 row.size = update.total;
@@ -376,6 +358,12 @@ impl AppView {
             if let Some(row) = view.downloads.iter_mut().find(|r| r.id == id) {
                 row.size = size;
                 row.per_source = vec![0; bots.len()];
+                if matches!(row.status, Status::Queued | Status::Resolving) {
+                    row.status = Status::Downloading;
+                    row.last_at = Instant::now();
+                    row.speed_samples.clear();
+                    row.speed_samples.push_back((row.last_at, row.downloaded));
+                }
             }
             cx.notify();
         });
@@ -388,6 +376,7 @@ impl AppView {
                 row.downloaded = row.size;
                 row.speed = 0.0;
                 row.path = path.into();
+                row.completed_at = Some(added_at_label().into());
             }
             view.status = "Download complete".into();
             cx.notify();
@@ -514,23 +503,29 @@ impl AppView {
                     continue;
                 }
                 let idle = now.duration_since(row.last_at).as_secs_f64();
-                if idle >= 0.5 {
-                    let inst = match (
-                        row.speed_samples.front().copied(),
-                        row.speed_samples.back().copied(),
-                    ) {
-                        (Some((t0, b0)), Some((t1, b1))) if t1 > t0 && b1 >= b0 => {
-                            (b1 - b0) as f64 / t1.duration_since(t0).as_secs_f64()
-                        }
-                        _ => 0.0,
-                    };
-                    let target = if idle >= 2.0 { 0.0 } else { inst * 0.7 };
-                    let new_speed = row.speed * 0.72 + target * 0.28;
-                    let new_speed = if new_speed < 512.0 { 0.0 } else { new_speed };
-                    if (new_speed - row.speed).abs() > 1.0 {
-                        row.speed = new_speed;
-                        changed = true;
+                let inst = match (
+                    row.speed_samples.front().copied(),
+                    row.speed_samples.back().copied(),
+                ) {
+                    (Some((t0, b0)), Some((t1, b1))) if t1 > t0 && b1 >= b0 => {
+                        (b1 - b0) as f64 / t1.duration_since(t0).as_secs_f64()
                     }
+                    _ => 0.0,
+                };
+                let target = if idle >= 3.0 { 0.0 } else { inst };
+                let new_speed = if row.speed <= 0.0 {
+                    target
+                } else {
+                    row.speed * 0.82 + target * 0.18
+                };
+                let new_speed = if new_speed < 512.0 && target < 512.0 {
+                    0.0
+                } else {
+                    new_speed
+                };
+                if (new_speed - row.speed).abs() > 256.0 || (new_speed == 0.0 && row.speed > 0.0) {
+                    row.speed = new_speed;
+                    changed = true;
                 }
             }
             if changed {
@@ -560,6 +555,9 @@ impl AppView {
             cx.notify();
             return;
         };
+        if let Some(row) = self.downloads.iter_mut().find(|r| r.id == id) {
+            row.status = Status::Resolving;
+        }
         self.status = "Resolving file...".into();
         let cfg = (*self.config).clone();
         let tx = self.event_tx.clone();
@@ -1235,20 +1233,19 @@ impl Render for AppView {
 impl AppView {
     fn render_row(&self, row: &DownloadRow, cx: &Context<Self>) -> impl IntoElement {
         let row_id = row.id;
-        let status_text = match row.status {
-            Status::Downloading => "Downloading",
-            Status::Paused => "Paused",
-            Status::Completed => "Completed",
-            Status::Failed => "Failed",
-        };
         let status_color = match row.status {
             Status::Completed => rgb(0x4a9fe0),
             Status::Failed => rgb(0xe5484d),
             Status::Paused => rgb(0xf0b429),
             Status::Downloading => rgb(0x5aa9e6),
+            Status::Queued | Status::Resolving => rgb(0x8b93a6),
         };
         let size_text = if row.size > 0 {
-            format_size(row.size)
+            format!(
+                "{}/{}",
+                format_size(row.downloaded.min(row.size)),
+                format_size(row.size)
+            )
         } else {
             format_size(row.downloaded)
         };
@@ -1259,13 +1256,95 @@ impl AppView {
         };
         let toggle_icon = if row.paused { PLAY_SVG } else { PAUSE_SVG };
         let can_toggle = matches!(row.status, Status::Downloading | Status::Paused);
+        let progress_pct = if row.size > 0 {
+            ((row.downloaded.min(row.size) as f64 / row.size as f64) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let progress_label = format!("{}%", progress_pct.round() as u64);
+        let eta_text =
+            if row.status == Status::Downloading && row.speed > 1.0 && row.size > row.downloaded {
+                format_eta((row.size - row.downloaded) as f64 / row.speed)
+            } else if row.status == Status::Paused {
+                "Paused".to_string()
+            } else if row.status == Status::Failed {
+                "Failed".to_string()
+            } else if row.status == Status::Completed {
+                row.completed_at
+                    .clone()
+                    .unwrap_or_else(|| row.added_at.clone())
+                    .to_string()
+            } else {
+                "--".to_string()
+            };
+        let status_or_progress: gpui_kit::AnyElement = if row.status == Status::Completed {
+            div()
+                .w(px(210.))
+                .flex_shrink_0()
+                .text_sm()
+                .text_color(status_color)
+                .child("Complete")
+                .into_any_element()
+        } else if row.status == Status::Failed {
+            div()
+                .w(px(210.))
+                .flex_shrink_0()
+                .text_sm()
+                .text_color(status_color)
+                .child("Failed")
+                .into_any_element()
+        } else if matches!(row.status, Status::Queued | Status::Resolving) {
+            div()
+                .w(px(210.))
+                .flex_shrink_0()
+                .text_sm()
+                .text_color(rgb(0x8b93a6))
+                .child(if row.status == Status::Queued {
+                    "Queued"
+                } else {
+                    "Resolving..."
+                })
+                .into_any_element()
+        } else {
+            let bar_fill =
+                (150.0 * progress_pct / 100.0).max(if progress_pct > 0.0 { 2.0 } else { 0.0 });
+            h_flex()
+                .w(px(210.))
+                .flex_shrink_0()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .h(px(6.))
+                        .rounded(px(3.))
+                        .bg(rgb(0x2a3140))
+                        .child(div().h_full().w(px(bar_fill as f32)).rounded(px(3.)).bg(
+                            if row.paused {
+                                rgb(0xf0b429)
+                            } else {
+                                rgb(0x4a9fe0)
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .w(px(36.))
+                        .flex_shrink_0()
+                        .text_right()
+                        .text_xs()
+                        .text_color(rgb(0x8b93a6))
+                        .child(progress_label),
+                )
+                .into_any_element()
+        };
 
         h_flex()
             .w_full()
-            .h(px(40.))
+            .h(px(44.))
             .flex_shrink_0()
             .items_center()
-            .gap_3()
+            .gap_2()
             .px_3()
             .border_b_1()
             .border_color(rgb(0x1c202b))
@@ -1310,7 +1389,8 @@ impl AppView {
             )
             .child(
                 div()
-                    .flex_1()
+                    .w(px(260.))
+                    .flex_shrink_0()
                     .min_w_0()
                     .truncate()
                     .text_sm()
@@ -1319,21 +1399,15 @@ impl AppView {
             )
             .child(
                 div()
-                    .w(px(78.))
+                    .w(px(120.))
                     .flex_shrink_0()
                     .text_right()
                     .text_sm()
+                    .whitespace_nowrap()
                     .text_color(rgb(0xb7bdc9))
                     .child(size_text),
             )
-            .child(
-                div()
-                    .w(px(96.))
-                    .flex_shrink_0()
-                    .text_sm()
-                    .text_color(status_color)
-                    .child(status_text),
-            )
+            .child(status_or_progress)
             .child(
                 div()
                     .w(px(18.))
@@ -1353,12 +1427,12 @@ impl AppView {
             )
             .child(
                 div()
-                    .w(px(120.))
-                    .flex_shrink_0()
+                    .flex_1()
+                    .min_w(px(100.))
                     .text_right()
                     .text_sm()
                     .text_color(rgb(0xb7bdc9))
-                    .child(row.added_at.clone()),
+                    .child(eta_text),
             )
     }
 
@@ -1551,6 +1625,23 @@ fn format_speed(bytes_per_sec: f64) -> String {
         "0 B/s".to_string()
     } else {
         format!("{}/s", format_size(bytes_per_sec as u64))
+    }
+}
+
+fn format_eta(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return "--".to_string();
+    }
+    let secs = seconds.round() as u64;
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m left")
+    } else if m > 0 {
+        format!("{m}m {s:02}s left")
+    } else {
+        format!("{s}s left")
     }
 }
 
