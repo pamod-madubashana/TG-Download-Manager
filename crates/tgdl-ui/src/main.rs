@@ -1361,7 +1361,13 @@ impl Render for AppView {
                             .child(div().flex_1().min_w(px(160.)).child("Name"))
                             .child(div().w(px(112.)).mr_2().text_center().child("Size"))
                             .child(div().w(px(84.)).child("Status"))
-                            .child(div().w(px(160.)).text_center().child("Progress"))
+                            .child(
+                                div()
+                                    .w(px(160.))
+                                    .pr(px(44.))
+                                    .text_center()
+                                    .child("Progress"),
+                            )
                             .child(div().w(px(76.)).text_center().child("Download"))
                             .child(div().w(px(96.)).text_center().child("Added"))
                             .child(div().w(px(18.))),
