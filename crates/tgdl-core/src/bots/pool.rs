@@ -130,4 +130,32 @@ impl BotPool {
     pub fn take_updates(&mut self, index: usize) -> Option<Receiver<UpdatesLike>> {
         self.bots.get_mut(index)?.updates.take()
     }
+
+    pub fn disconnect_all(&self) {
+        for bot in &self.bots {
+            tracing::info!(name = %bot.name, "bot: disconnecting");
+            bot.client.disconnect();
+        }
+    }
+
+    pub async fn wait_until_closed(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        for bot in &self.bots {
+            while !bot._runner.is_finished() {
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::warn!(name = %bot.name, "bot: shutdown timed out");
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            tracing::info!(name = %bot.name, "bot: disconnected");
+        }
+        true
+    }
+}
+
+impl Drop for BotPool {
+    fn drop(&mut self) {
+        self.disconnect_all();
+    }
 }
