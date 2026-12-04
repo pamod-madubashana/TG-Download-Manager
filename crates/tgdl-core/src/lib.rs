@@ -16,7 +16,11 @@ pub mod scheduler;
 pub mod storage;
 
 pub use bots::BotPool;
-pub use config::{BotConfig, ChatConfig, Config, DownloadConfig, TelegramConfig};
+pub use config::set_start_on_login;
+pub use config::{
+    BotConfig, ChatConfig, Config, DownloadConfig, QueueRecord, QueueState, QueueStatus,
+    TelegramConfig,
+};
 pub use error::{DownloadError, FetchError};
 pub use model::{ChunkRange, DownloadPlan, FileMeta};
 pub use scheduler::{DownloadStats, ProgressUpdate, Scheduler, SchedulerOptions};

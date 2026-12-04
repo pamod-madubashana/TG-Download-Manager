@@ -46,12 +46,47 @@ pub struct ChatConfig {
     pub listen: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QueueStatus {
+    Queued,
+    Resolving,
+    Downloading,
+    Paused,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueueRecord {
+    pub id: usize,
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+    pub downloaded: u64,
+    pub status: QueueStatus,
+    pub per_source: Vec<u64>,
+    pub added_at: String,
+    pub completed_at: Option<String>,
+    pub path: String,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct QueueState {
+    pub next_id: usize,
+    pub records: Vec<QueueRecord>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     pub telegram: TelegramConfig,
     pub download: DownloadConfig,
     pub bots: Vec<BotConfig>,
     pub chat: ChatConfig,
+    #[serde(default)]
+    pub queue: QueueState,
+    #[serde(default = "default_start_on_login")]
+    pub start_on_login: bool,
 }
 
 impl Default for Config {
@@ -81,6 +116,8 @@ impl Default for Config {
                 title: None,
                 listen: true,
             },
+            queue: QueueState::default(),
+            start_on_login: true,
         }
     }
 }
@@ -149,6 +186,37 @@ fn default_request_size_kib() -> u64 {
 
 fn default_max_global_concurrency() -> usize {
     12
+}
+
+fn default_start_on_login() -> bool {
+    true
+}
+
+pub fn set_start_on_login(enabled: bool) -> Result<(), DownloadError> {
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::{
+            RegKey,
+            enums::{HKEY_CURRENT_USER, KEY_SET_VALUE},
+        };
+        const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+        const APP_NAME: &str = "TG Download Manager";
+        let key = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
+            .map_err(|e| DownloadError::Config(format!("startup registry unavailable: {e}")))?;
+        if enabled {
+            let exe = std::env::current_exe()?;
+            let command = format!("\"{}\"", exe.to_string_lossy());
+            key.set_value(APP_NAME, &command).map_err(|e| {
+                DownloadError::Config(format!("startup registry write failed: {e}"))
+            })?;
+        } else {
+            let _ = key.delete_value(APP_NAME);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = enabled;
+    Ok(())
 }
 
 fn device_key() -> Result<Key<Aes256Gcm>, DownloadError> {
@@ -288,12 +356,29 @@ mod tests {
         config.telegram.api_hash = "secret".into();
         config.bots[0].token = "bot-token".into();
         config.chat.chat_id = Some(-100123);
+        config.start_on_login = false;
+        config.queue.next_id = 7;
+        config.queue.records.push(QueueRecord {
+            id: 6,
+            name: "clip.mp4".into(),
+            url: "https://t.me/c/1/2".into(),
+            size: 4096,
+            downloaded: 2048,
+            status: QueueStatus::Paused,
+            per_source: vec![1024, 1024],
+            added_at: "Today 10:20 AM".into(),
+            completed_at: None,
+            path: String::new(),
+            paused: true,
+        });
         config.save_to(&path).unwrap();
         assert_ne!(
             std::fs::read(&path).unwrap(),
             toml::to_string(&config).unwrap().into_bytes()
         );
-        assert_eq!(Config::load_from(&path).unwrap(), config);
+        let loaded = Config::load_from(&path).unwrap();
+        assert_eq!(loaded, config);
+        assert!(!loaded.start_on_login);
     }
 
     #[test]

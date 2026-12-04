@@ -4,6 +4,7 @@ use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::{
     App, Bounds, Context, Entity, Render, SharedString, Window, WindowBounds, WindowControlArea,
@@ -11,15 +12,22 @@ use gpui_kit::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::VecDeque;
+use std::ffi::OsStr;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::os::windows::ffi::OsStrExt;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::{Duration, Instant};
+use tgdl_core::QueueStatus as Status;
 use tgdl_core::bots::{QueuedFile, SharedClients, add_bots, chat_title, ensure_chat, listener};
 use tgdl_core::download::{DownloadManager, DownloadState, ManagerOptions, verify_access};
 use tgdl_core::source::ChunkSource;
 use tgdl_core::source::telegram::TelegramSource;
 use tgdl_core::{
-    BotConfig, BotPool, Config, DownloadPlan, FileMeta, ProgressUpdate, Scheduler, SchedulerOptions,
+    BotConfig, BotPool, Config, DownloadPlan, FileMeta, ProgressUpdate, QueueRecord, QueueState,
+    Scheduler, SchedulerOptions, set_start_on_login,
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -34,6 +42,9 @@ const WINDOW_MINIMIZE_SVG: &[u8] = include_bytes!("../assets/icons/window-minimi
 const WINDOW_MAXIMIZE_SVG: &[u8] = include_bytes!("../assets/icons/window-maximize.svg");
 const WINDOW_RESTORE_SVG: &[u8] = include_bytes!("../assets/icons/window-restore.svg");
 const WINDOW_CLOSE_SVG: &[u8] = include_bytes!("../assets/icons/window-close.svg");
+const SINGLE_INSTANCE_MUTEX: &str = "Local\\TGDownloadManager_SingleInstance";
+const SINGLE_INSTANCE_PORT: u16 = 54321;
+static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
 
 #[link(name = "dwmapi")]
 unsafe extern "system" {
@@ -48,6 +59,7 @@ unsafe extern "system" {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+    fn SetForegroundWindow(hwnd: isize) -> i32;
 }
 
 #[repr(C)]
@@ -66,6 +78,12 @@ struct WinSystemTime {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLocalTime(lp_system_time: *mut WinSystemTime);
+    fn CreateMutexW(
+        lp_mutex_attributes: *const std::ffi::c_void,
+        b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> isize;
+    fn GetLastError() -> u32;
 }
 
 fn added_at_label() -> String {
@@ -75,6 +93,53 @@ fn added_at_label() -> String {
     let hour = if hour == 0 { 12 } else { hour };
     let meridiem = if now.w_hour < 12 { "AM" } else { "PM" };
     format!("Today {}:{:02} {}", hour, now.w_minute, meridiem)
+}
+
+fn wide(value: &str) -> Vec<u16> {
+    OsStr::new(value)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn acquire_single_instance() -> bool {
+    unsafe {
+        let name = wide(SINGLE_INSTANCE_MUTEX);
+        let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        handle != 0 && GetLastError() != 183
+    }
+}
+
+fn notify_running(command: &[u8; 4]) {
+    let address = (Ipv4Addr::LOCALHOST, SINGLE_INSTANCE_PORT).into();
+    if let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(500)) {
+        let _ = stream.write_all(command);
+    }
+}
+
+fn restore_window() {
+    let hwnd = MAIN_WINDOW.load(Ordering::Relaxed);
+    if hwnd != 0 {
+        unsafe {
+            ShowWindow(hwnd, 5);
+            SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+fn graceful_shutdown(pools: Vec<Arc<BotPool>>) {
+    std::thread::spawn(move || {
+        for pool in &pools {
+            pool.disconnect_all();
+        }
+        runtime().block_on(async {
+            for pool in &pools {
+                pool.wait_until_closed(Duration::from_secs(5)).await;
+            }
+        });
+        tracing::info!("ui: graceful shutdown complete");
+        std::process::exit(0);
+    });
 }
 
 static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
@@ -129,16 +194,6 @@ fn runtime() -> tokio::runtime::Handle {
         .clone()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Status {
-    Queued,
-    Resolving,
-    Downloading,
-    Paused,
-    Completed,
-    Failed,
-}
-
 struct DownloadRow {
     id: usize,
     name: SharedString,
@@ -157,6 +212,7 @@ struct DownloadRow {
     path: SharedString,
     paused: bool,
     pause_tx: Option<tokio::sync::watch::Sender<bool>>,
+    pending_launch: bool,
 }
 
 impl DownloadRow {
@@ -185,6 +241,55 @@ impl DownloadRow {
             path: "".into(),
             paused: false,
             pause_tx: None,
+            pending_launch: false,
+        }
+    }
+
+    fn from_record(record: QueueRecord) -> Self {
+        let now = Instant::now();
+        let terminal = matches!(record.status, Status::Completed | Status::Failed);
+        let paused = record.paused && !terminal;
+        let status = if terminal {
+            record.status
+        } else if paused {
+            Status::Paused
+        } else {
+            Status::Queued
+        };
+        Self {
+            id: record.id,
+            name: record.name.into(),
+            url: record.url.into(),
+            size: record.size,
+            downloaded: record.downloaded,
+            speed: 0.0,
+            status,
+            per_source: record.per_source,
+            last_bytes: record.downloaded,
+            last_at: now,
+            speed_samples: std::collections::VecDeque::from([(now, record.downloaded)]),
+            added_at: record.added_at.into(),
+            completed_at: record.completed_at.map(Into::into),
+            path: record.path.into(),
+            paused,
+            pause_tx: None,
+            pending_launch: !terminal && !paused,
+        }
+    }
+
+    fn to_record(&self) -> QueueRecord {
+        QueueRecord {
+            id: self.id,
+            name: self.name.to_string(),
+            url: self.url.to_string(),
+            size: self.size,
+            downloaded: self.downloaded,
+            status: self.status,
+            per_source: self.per_source.clone(),
+            added_at: self.added_at.to_string(),
+            completed_at: self.completed_at.as_ref().map(|s| s.to_string()),
+            path: self.path.to_string(),
+            paused: self.paused,
         }
     }
 }
@@ -199,8 +304,10 @@ enum UiEvent {
     ChatTitle(String),
     BotUsernames(Vec<String>),
     BotsReady(SharedClients),
+    PoolReady(Arc<BotPool>),
+    ShowWindow,
+    Shutdown,
     Notice(String),
-    PauseTx(usize, tokio::sync::watch::Sender<bool>),
 }
 
 struct AppView {
@@ -217,12 +324,15 @@ struct AppView {
     bot_token_inputs: Vec<Entity<InputState>>,
     downloads: Vec<DownloadRow>,
     show_settings: bool,
+    start_on_login: bool,
     listener_started: bool,
     status: SharedString,
     bot_usernames: Vec<String>,
     shared_clients: Option<SharedClients>,
+    pools: Vec<Arc<BotPool>>,
     config: Arc<Config>,
     next_id: usize,
+    last_state_save: Instant,
     event_tx: UnboundedSender<UiEvent>,
 }
 
@@ -240,12 +350,16 @@ impl AppView {
             Err(e) => (Config::default(), format!("Config error: {e}")),
         };
         let config = Arc::new(config);
+        if let Err(e) = set_start_on_login(config.start_on_login) {
+            tracing::warn!(error = %e, "ui: could not update startup setting");
+        }
         let output_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("downloads")
                 .default_value(config.download.output_dir.clone())
         });
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search in downloads..."));
         let api_id_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("API ID")
@@ -304,6 +418,42 @@ impl AppView {
             })
             .collect();
         let (event_tx, rx) = mpsc::unbounded_channel::<UiEvent>();
+        let ipc_tx = event_tx.clone();
+        std::thread::spawn(move || {
+            let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, SINGLE_INSTANCE_PORT)) {
+                Ok(listener) => listener,
+                Err(e) => {
+                    tracing::warn!(error = %e, "ui: single-instance listener unavailable");
+                    return;
+                }
+            };
+            let mut command = [0u8; 4];
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                if stream.read_exact(&mut command).is_err() {
+                    continue;
+                }
+                match &command {
+                    b"SHOW" => {
+                        let _ = ipc_tx.send(UiEvent::ShowWindow);
+                    }
+                    b"KILL" => {
+                        let _ = ipc_tx.send(UiEvent::Shutdown);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let queue: QueueState = config.queue.clone();
+        let downloads: Vec<DownloadRow> = queue
+            .records
+            .into_iter()
+            .map(DownloadRow::from_record)
+            .collect();
+        let next_id = queue
+            .next_id
+            .max(1)
+            .max(downloads.iter().map(|row| row.id + 1).max().unwrap_or(1));
         let mut view = Self {
             output_input,
             search_input,
@@ -316,14 +466,17 @@ impl AppView {
             attempts_input,
             chat_id_input,
             bot_token_inputs,
-            downloads: Vec::new(),
+            downloads,
             show_settings: false,
+            start_on_login: config.start_on_login,
             listener_started: false,
             status: initial_status.into(),
             bot_usernames: Vec::new(),
             shared_clients: None,
+            pools: Vec::new(),
             config,
-            next_id: 1,
+            next_id,
+            last_state_save: Instant::now(),
             event_tx,
         };
         view.spawn_listener();
@@ -367,6 +520,7 @@ impl AppView {
                     row.speed_samples.push_back((row.last_at, row.downloaded));
                 }
             }
+            view.save_queue();
             cx.notify();
         });
     }
@@ -381,6 +535,7 @@ impl AppView {
                 row.completed_at = Some(added_at_label().into());
             }
             view.status = "Download complete".into();
+            view.save_queue();
             cx.notify();
         });
     }
@@ -392,6 +547,7 @@ impl AppView {
                 row.speed = 0.0;
             }
             view.status = err.into();
+            view.save_queue();
             cx.notify();
         });
     }
@@ -401,7 +557,7 @@ impl AppView {
             let out = view.config.download.output_dir.clone();
             let id = view.enqueue(file.link.clone(), Some(file.name.clone()));
             view.status = format!("Queued {}", file.name).into();
-            view.launch_download(id, file.link, out, cx);
+            view.launch_download(id, file.link, out, cx, false);
             cx.notify();
         });
     }
@@ -446,7 +602,37 @@ impl AppView {
         tracing::info!(bots = clients.len(), "ui: shared clients ready");
         AppViews::update(cx, |view, cx| {
             view.shared_clients = Some(clients);
+            let out = view.config.download.output_dir.clone();
+            let pending: Vec<(usize, String, bool)> = view
+                .downloads
+                .iter()
+                .filter(|row| row.pending_launch)
+                .map(|row| (row.id, row.url.to_string(), row.paused))
+                .collect();
+            for (id, link, paused) in pending {
+                view.launch_download(id, link, out.clone(), cx, paused);
+            }
+            view.save_queue();
             cx.notify();
+        });
+    }
+
+    fn apply_pool_ready(cx: &mut App, pool: Arc<BotPool>) {
+        AppViews::update(cx, |view, _cx| {
+            if !view.pools.iter().any(|item| Arc::ptr_eq(item, &pool)) {
+                view.pools.push(pool);
+            }
+        });
+    }
+
+    fn apply_show_window(_cx: &mut App) {
+        restore_window();
+    }
+
+    fn apply_shutdown(cx: &mut App) {
+        AppViews::update(cx, |view, _cx| {
+            view.save_queue();
+            graceful_shutdown(view.pools.clone());
         });
     }
 
@@ -454,14 +640,6 @@ impl AppView {
         AppViews::update(cx, |view, cx| {
             view.status = message.into();
             cx.notify();
-        });
-    }
-
-    fn apply_pause_tx(cx: &mut App, id: usize, pause_tx: tokio::sync::watch::Sender<bool>) {
-        AppViews::update(cx, |view, _cx| {
-            if let Some(row) = view.downloads.iter_mut().find(|r| r.id == id) {
-                row.pause_tx = Some(pause_tx);
-            }
         });
     }
 
@@ -492,6 +670,7 @@ impl AppView {
             } else {
                 "Download resumed".into()
             };
+            self.save_queue();
         }
         cx.notify();
     }
@@ -533,38 +712,77 @@ impl AppView {
             if changed {
                 cx.notify();
             }
+            if now.duration_since(view.last_state_save) >= std::time::Duration::from_secs(2) {
+                view.last_state_save = now;
+                view.save_queue();
+            }
         });
+    }
+
+    fn save_queue(&mut self) {
+        let mut config = (*self.config).clone();
+        config.queue = QueueState {
+            next_id: self.next_id,
+            records: self.downloads.iter().map(DownloadRow::to_record).collect(),
+        };
+        match config.save() {
+            Ok(()) => self.config = Arc::new(config),
+            Err(e) => tracing::warn!(error = %e, "ui: could not save queue state"),
+        }
     }
 
     fn enqueue(&mut self, link: String, name: Option<String>) -> usize {
         let id = self.next_id;
         self.next_id += 1;
         self.downloads.push(DownloadRow::new(id, link, name));
+        self.save_queue();
         id
     }
 
-    fn launch_download(&mut self, id: usize, link: String, out: String, cx: &mut Context<Self>) {
+    fn launch_download(
+        &mut self,
+        id: usize,
+        link: String,
+        out: String,
+        cx: &mut Context<Self>,
+        initial_paused: bool,
+    ) {
         if link.trim().is_empty() {
             self.status = "Queued message has no link".into();
             cx.notify();
             return;
         }
         let Some(shared) = self.shared_clients.clone() else {
-            self.status = "Bots not ready yet".into();
+            self.status = "Bots not ready yet - queued".into();
             if let Some(row) = self.downloads.iter_mut().find(|r| r.id == id) {
-                row.status = Status::Failed;
+                row.status = Status::Queued;
+                row.pending_launch = true;
             }
+            self.save_queue();
             cx.notify();
             return;
         };
+        let (pause_tx, pause_rx) = tokio::sync::watch::channel(initial_paused);
         if let Some(row) = self.downloads.iter_mut().find(|r| r.id == id) {
-            row.status = Status::Resolving;
+            row.paused = initial_paused;
+            row.pending_launch = false;
+            row.pause_tx = Some(pause_tx);
+            row.status = if initial_paused {
+                Status::Paused
+            } else {
+                Status::Resolving
+            };
         }
-        self.status = "Resolving file...".into();
+        self.status = if initial_paused {
+            "Download paused".into()
+        } else {
+            "Resolving file...".into()
+        };
+        self.save_queue();
         let cfg = (*self.config).clone();
         let tx = self.event_tx.clone();
         runtime().spawn(async move {
-            match run_download(cfg, shared, link, out, id, tx.clone()).await {
+            match run_download(cfg, shared, link, out, id, tx.clone(), pause_rx).await {
                 Ok(path) => {
                     let _ = tx.send(UiEvent::Done(id, path));
                 }
@@ -630,6 +848,8 @@ impl AppView {
             let _ = tx.send(UiEvent::BotUsernames(usernames.clone()));
             if clients.is_empty() {
                 tracing::error!("ui: no bots configured for listener");
+                pool.disconnect_all();
+                pool.wait_until_closed(std::time::Duration::from_secs(5)).await;
                 let _ = tx.send(UiEvent::Notice("no bots configured".into()));
                 return;
             }
@@ -638,10 +858,14 @@ impl AppView {
                 .collect();
             if updates.len() != clients.len() {
                 tracing::error!(peers = clients.len(), streams = updates.len(), "ui: listener update streams unavailable");
+                pool.disconnect_all();
+                pool.wait_until_closed(std::time::Duration::from_secs(5)).await;
                 let _ = tx.send(UiEvent::Notice("listener updates unavailable".into()));
                 return;
             }
-            let shared = SharedClients::from_pool(Arc::new(pool));
+            let pool = Arc::new(pool);
+            let _ = tx.send(UiEvent::PoolReady(pool.clone()));
+            let shared = SharedClients::from_pool(pool);
             let _ = tx.send(UiEvent::BotsReady(shared));
             match chat_title(&clients[0], chat_id).await {
                 Ok(title) => {
@@ -693,11 +917,15 @@ impl AppView {
                 token: input.read(cx).value().to_string(),
             })
             .collect();
+        config.start_on_login = self.start_on_login;
         match config.save() {
             Ok(()) => {
                 self.config = Arc::new(config);
                 self.show_settings = false;
-                self.status = "Settings saved to config.tgdm".into();
+                self.status = match set_start_on_login(self.start_on_login) {
+                    Ok(()) => "Settings saved to config.tgdm".into(),
+                    Err(e) => format!("Saved, but startup setting failed: {e}").into(),
+                };
                 self.spawn_listener();
             }
             Err(e) => self.status = format!("Could not save settings: {e}").into(),
@@ -719,6 +947,9 @@ impl AppView {
                 }
             };
             let Some(client) = pool.first().map(|bot| bot.client.clone()) else {
+                pool.disconnect_all();
+                pool.wait_until_closed(std::time::Duration::from_secs(5))
+                    .await;
                 let _ = tx.send(UiEvent::Notice("no bots configured".into()));
                 return;
             };
@@ -730,6 +961,9 @@ impl AppView {
                         .map(|bot| bot.username.clone())
                         .collect::<Vec<_>>();
                     if let Err(e) = add_bots(&client, chat, &usernames).await {
+                        pool.disconnect_all();
+                        pool.wait_until_closed(std::time::Duration::from_secs(5))
+                            .await;
                         let _ = tx.send(UiEvent::Notice(format!("add bots: {e}")));
                         return;
                     }
@@ -739,6 +973,9 @@ impl AppView {
                     let _ = tx.send(UiEvent::Notice(format!("create chat: {e}")));
                 }
             }
+            pool.disconnect_all();
+            pool.wait_until_closed(std::time::Duration::from_secs(5))
+                .await;
             drop(pool);
         });
         cx.notify();
@@ -763,6 +1000,7 @@ async fn run_download(
     out: String,
     id: usize,
     tx: UnboundedSender<UiEvent>,
+    pause_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<String, String> {
     let mut manager = DownloadManager::new(ManagerOptions {
         retry_base: std::time::Duration::from_millis(50),
@@ -820,9 +1058,6 @@ async fn run_download(
             let _ = forward.send(UiEvent::Progress(id, update));
         }
     });
-    let (pause_tx, pause_rx) = tokio::sync::watch::channel(false);
-    let _ = tx.send(UiEvent::PauseTx(id, pause_tx));
-
     let out_dir = if out.is_empty() {
         config.download.output_dir.clone()
     } else {
@@ -861,8 +1096,7 @@ impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = rgb(0x0b0d14);
         let surface = rgb(0x11141c);
-        let card = rgb(0x161a24);
-        let raised = rgb(0x1a1e28);
+        let raised = rgb(0x161a23);
         let border = rgb(0x232836);
         let muted = rgb(0x8b93a6);
         let text = rgb(0xeef0f5);
@@ -885,9 +1119,10 @@ impl Render for AppView {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let chat_meta = match self.config.chat.chat_id {
-            Some(_) => format!("{chat_title} - {bot_names}"),
-            None => format!("No chat linked - {bot_names}"),
+        let chat_meta = if chat_linked {
+            bot_names
+        } else {
+            format!("Not linked - {bot_names}")
         };
 
         div()
@@ -984,7 +1219,7 @@ impl Render for AppView {
                             .text_color(text)
                             .accessibility_label("Close")
                             .on_click(cx.listener(|this, _, window, _cx| {
-                                let clients = this.shared_clients.clone();
+                                this.save_queue();
                                 if let Ok(handle) = HasWindowHandle::window_handle(window)
                                     && let RawWindowHandle::Win32(win32) = handle.as_raw()
                                 {
@@ -994,16 +1229,6 @@ impl Render for AppView {
                                 } else {
                                     window.remove_window();
                                 }
-                                std::thread::spawn(move || {
-                                    if let Some(shared) = clients {
-                                        for (name, client) in shared.bots() {
-                                            tracing::info!(bot = %name, "ui: disconnecting bot");
-                                            client.disconnect();
-                                        }
-                                    }
-                                    std::thread::sleep(std::time::Duration::from_millis(1500));
-                                    std::process::exit(0);
-                                });
                             })),
                     ),
             )
@@ -1088,51 +1313,58 @@ impl Render for AppView {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .px_4()
-                    .pb_4()
-                    .pt_3()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .px_4()
+                    .pb_3()
                     .child(
-                        div()
-                            .h(px(64.))
+                        h_flex()
+                            .h(px(40.))
                             .flex_shrink_0()
-                            .px_4()
-                            .gap_3()
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(border)
-                            .bg(card)
-                            .flex()
                             .items_center()
+                            .gap_2()
+                            .px_2()
+                            .border_b_1()
+                            .border_color(border)
                             .child(
                                 div()
                                     .w(px(8.))
                                     .h(px(8.))
+                                    .flex_shrink_0()
                                     .rounded(px(4.))
                                     .bg(if chat_linked { accent } else { muted }),
                             )
                             .child(
-                                v_flex()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(text)
-                                            .child(chat_title.clone()),
-                                    )
-                                    .child(
-                                        div().text_xs().text_color(muted).child(chat_meta.clone()),
-                                    ),
-                            )
-                            .child(div().flex_1())
-                            .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(self.status.clone()),
-                            ),
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(text)
+                                    .child(chat_title.clone()),
+                            )
+                            .child(div().text_xs().text_color(muted).child(chat_meta.clone()))
+                            .child(div().flex_1())
+                            .child(div().text_xs().text_color(muted).child(self.status.clone())),
+                    )
+                    .child(
+                        h_flex()
+                            .h(px(28.))
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .bg(rgb(0x0e1118))
+                            .text_xs()
+                            .text_color(muted)
+                            .child(div().w(px(16.)))
+                            .child(div().w(px(18.)))
+                            .child(div().w(px(24.)).child("#"))
+                            .child(div().flex_1().min_w(px(160.)).child("Name"))
+                            .child(div().w(px(112.)).mr_2().text_center().child("Size"))
+                            .child(div().w(px(84.)).child("Status"))
+                            .child(div().w(px(160.)).text_center().child("Progress"))
+                            .child(div().w(px(76.)).text_center().child("Download"))
+                            .child(div().w(px(96.)).text_center().child("Added"))
+                            .child(div().w(px(18.))),
                     )
                     .child(
                         div()
@@ -1140,91 +1372,31 @@ impl Render for AppView {
                             .min_h_0()
                             .flex()
                             .flex_col()
-                            .rounded(px(16.))
-                            .border_1()
-                            .border_color(border)
-                            .bg(surface)
-                            .child(
-                                div()
-                                    .h(px(64.))
-                                    .flex_shrink_0()
-                                    .px_4()
-                                    .flex()
-                                    .flex_col()
-                                    .justify_center()
-                                    .gap_1()
-                                    .border_b_1()
-                                    .border_color(border)
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_medium()
-                                            .text_color(text)
-                                            .child("Media queue"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child("Posts in your linked chat appear here"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .flex()
-                                    .flex_col()
-                                    .overflow_y_scrollbar()
-                                    .when(self.downloads.is_empty(), |this| {
-                                        this.items_center().justify_center().child(
-                                            v_flex()
-                                                .w(px(424.))
-                                                .p_8()
-                                                .gap_3()
-                                                .rounded(px(16.))
-                                                .border_1()
-                                                .border_color(border)
-                                                .bg(card)
-                                                .items_center()
-                                                .child(
-                                                    div()
-                                                        .size(px(48.))
-                                                        .rounded(px(14.))
-                                                        .bg(rgb(0x1b2b3d))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .text_color(accent)
-                                                        .child(
-                                                            Icon::default()
-                                                                .data(PAPER_PLANE_SVG)
-                                                                .size(px(24.)),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_lg()
-                                                        .font_medium()
-                                                        .text_color(text)
-                                                        .child("Waiting for media"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .text_color(secondary)
-                                                        .child(
-                                                            "Send a photo, video, or file to the linked chat. Every bot in the chat can add it to this queue.",
-                                                        ),
-                                                )
+                            .overflow_y_scrollbar()
+                            .when(self.downloads.is_empty(), |this| {
+                                this.items_center().justify_center().child(
+                                    v_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(div().text_color(muted).child(
+                                            Icon::default().data(PAPER_PLANE_SVG).size(px(24.)),
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(secondary)
+                                                .child("Waiting for media"),
                                         )
-                                    })
-                                    .when(!self.downloads.is_empty(), |this| {
-                                        this.children(
-                                            self.downloads.iter().map(|row| self.render_row(row, cx)),
-                                        )
-                                    }),
-                            ),
+                                        .child(div().text_xs().text_color(muted).child(
+                                            "Send a photo, video, or file to the linked chat",
+                                        )),
+                                )
+                            })
+                            .when(!self.downloads.is_empty(), |this| {
+                                this.children(
+                                    self.downloads.iter().map(|row| self.render_row(row, cx)),
+                                )
+                            }),
                     ),
             )
             .when(self.show_settings, |this| {
@@ -1235,12 +1407,13 @@ impl Render for AppView {
 impl AppView {
     fn render_row(&self, row: &DownloadRow, cx: &Context<Self>) -> impl IntoElement {
         let row_id = row.id;
-        let status_color = match row.status {
-            Status::Completed => rgb(0x4a9fe0),
-            Status::Failed => rgb(0xe5484d),
-            Status::Paused => rgb(0xf0b429),
-            Status::Downloading => rgb(0x5aa9e6),
-            Status::Queued | Status::Resolving => rgb(0x8b93a6),
+        let (status_text, status_color) = match row.status {
+            Status::Completed => ("Completed", rgb(0x8b93a6)),
+            Status::Failed => ("Failed", rgb(0xd97070)),
+            Status::Paused => ("Paused", rgb(0xd9a441)),
+            Status::Downloading => ("Downloading", rgb(0x6db2e6)),
+            Status::Queued => ("Queued", rgb(0x8b93a6)),
+            Status::Resolving => ("Resolving", rgb(0x8b93a6)),
         };
         let size_text = if row.size > 0 {
             format!(
@@ -1267,79 +1440,11 @@ impl AppView {
         let eta_text =
             if row.status == Status::Downloading && row.speed > 1.0 && row.size > row.downloaded {
                 format_eta((row.size - row.downloaded) as f64 / row.speed)
-            } else if row.status == Status::Paused {
-                "Paused".to_string()
-            } else if row.status == Status::Failed {
-                "Failed".to_string()
-            } else if row.status == Status::Completed {
-                row.completed_at
-                    .clone()
-                    .unwrap_or_else(|| row.added_at.clone())
-                    .to_string()
             } else {
-                "--".to_string()
+                String::new()
             };
-        let status_or_progress: gpui_kit::AnyElement = if row.status == Status::Completed {
-            div()
-                .w(px(210.))
-                .flex_shrink_0()
-                .text_sm()
-                .text_color(status_color)
-                .child("Complete")
-                .into_any_element()
-        } else if row.status == Status::Failed {
-            div()
-                .w(px(210.))
-                .flex_shrink_0()
-                .text_sm()
-                .text_color(status_color)
-                .child("Failed")
-                .into_any_element()
-        } else if matches!(row.status, Status::Queued | Status::Resolving) {
-            div()
-                .w(px(210.))
-                .flex_shrink_0()
-                .text_sm()
-                .text_color(rgb(0x8b93a6))
-                .child(if row.status == Status::Queued {
-                    "Queued"
-                } else {
-                    "Resolving..."
-                })
-                .into_any_element()
-        } else {
-            let bar_fill =
-                (150.0 * progress_pct / 100.0).max(if progress_pct > 0.0 { 2.0 } else { 0.0 });
-            h_flex()
-                .w(px(210.))
-                .flex_shrink_0()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .h(px(6.))
-                        .rounded(px(3.))
-                        .bg(rgb(0x2a3140))
-                        .child(div().h_full().w(px(bar_fill as f32)).rounded(px(3.)).bg(
-                            if row.paused {
-                                rgb(0xf0b429)
-                            } else {
-                                rgb(0x4a9fe0)
-                            },
-                        )),
-                )
-                .child(
-                    div()
-                        .w(px(36.))
-                        .flex_shrink_0()
-                        .text_right()
-                        .text_xs()
-                        .text_color(rgb(0x8b93a6))
-                        .child(progress_label),
-                )
-                .into_any_element()
-        };
+        let bar_fill =
+            (112.0 * progress_pct / 100.0).max(if progress_pct > 0.0 { 2.0 } else { 0.0 }) as f32;
 
         h_flex()
             .w_full()
@@ -1347,12 +1452,13 @@ impl AppView {
             .flex_shrink_0()
             .items_center()
             .gap_2()
-            .px_3()
+            .px_2()
             .border_b_1()
             .border_color(rgb(0x1c202b))
+            .hover(|s| s.bg(rgb(0x151922)))
             .child(
                 div()
-                    .w(px(14.))
+                    .w(px(16.))
                     .h(px(14.))
                     .flex_shrink_0()
                     .rounded(px(3.))
@@ -1362,8 +1468,8 @@ impl AppView {
             .child(
                 div()
                     .id(("toggle", row_id as u64))
-                    .w(px(20.))
-                    .h(px(20.))
+                    .w(px(18.))
+                    .h(px(18.))
                     .flex_shrink_0()
                     .rounded(px(4.))
                     .flex()
@@ -1385,30 +1491,101 @@ impl AppView {
             )
             .child(
                 div()
+                    .w(px(24.))
                     .flex_shrink_0()
-                    .text_color(rgb(0x5aa9e6))
-                    .child(Icon::default().data(FOLDER_SVG).size(px(16.))),
+                    .text_xs()
+                    .text_color(rgb(0x8b93a6))
+                    .child(row.id.to_string()),
             )
             .child(
-                div()
+                h_flex()
                     .flex_1()
-                    .min_w(px(180.))
-                    .truncate()
-                    .text_sm()
-                    .text_color(rgb(0xeef0f5))
-                    .child(row.name.clone()),
+                    .min_w(px(160.))
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(rgb(0x8b93a6))
+                            .child(Icon::default().data(FOLDER_SVG).size(px(16.))),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_sm()
+                            .text_color(rgb(0xeef0f5))
+                            .child(row.name.clone()),
+                    ),
             )
             .child(
                 div()
-                    .w(px(132.))
+                    .w(px(112.))
+                    .mr_2()
                     .flex_shrink_0()
-                    .text_right()
-                    .text_sm()
+                    .text_center()
+                    .text_xs()
                     .whitespace_nowrap()
                     .text_color(rgb(0xb7bdc9))
                     .child(size_text),
             )
-            .child(status_or_progress)
+            .child(
+                v_flex()
+                    .w(px(84.))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .child(div().text_xs().text_color(status_color).child(status_text))
+                    .when(!eta_text.is_empty(), |this| {
+                        this.child(div().text_xs().text_color(rgb(0x8b93a6)).child(eta_text))
+                    }),
+            )
+            .child(
+                h_flex()
+                    .w(px(160.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(6.))
+                            .rounded(px(3.))
+                            .bg(rgb(0x252b38))
+                            .child(div().h_full().w(px(bar_fill)).rounded(px(3.)).bg(
+                                if row.paused {
+                                    rgb(0xd9a441)
+                                } else {
+                                    rgb(0x4a9fe0)
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w(px(36.))
+                            .flex_shrink_0()
+                            .text_right()
+                            .text_xs()
+                            .text_color(rgb(0x8b93a6))
+                            .child(progress_label),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(76.))
+                    .flex_shrink_0()
+                    .text_center()
+                    .text_xs()
+                    .text_color(rgb(0xb7bdc9))
+                    .child(speed_text),
+            )
+            .child(
+                div()
+                    .w(px(96.))
+                    .flex_shrink_0()
+                    .text_right()
+                    .text_xs()
+                    .text_color(rgb(0x8b93a6))
+                    .child(row.added_at.clone()),
+            )
             .child(
                 div()
                     .w(px(18.))
@@ -1417,24 +1594,6 @@ impl AppView {
                     .justify_center()
                     .text_color(rgb(0x8b93a6))
                     .child(Icon::default().data(MORE_VERTICAL_SVG).size(px(14.))),
-            )
-            .child(
-                div()
-                    .w(px(88.))
-                    .flex_shrink_0()
-                    .text_right()
-                    .text_sm()
-                    .text_color(rgb(0xb7bdc9))
-                    .child(speed_text),
-            )
-            .child(
-                div()
-                    .w(px(120.))
-                    .flex_shrink_0()
-                    .text_right()
-                    .text_sm()
-                    .text_color(rgb(0xb7bdc9))
-                    .child(eta_text),
             )
     }
 
@@ -1531,6 +1690,29 @@ impl AppView {
                                     .child(field("API ID".into(), self.api_id_input.clone()))
                                     .child(field("API hash".into(), self.api_hash_input.clone()))
                                     .child(field("Chat ID".into(), self.chat_id_input.clone())),
+                            )
+                            .child(
+                                v_flex().gap_3().child(section("Startup")).child(
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(text)
+                                                .child("Start on login"),
+                                        )
+                                        .child(
+                                            Switch::new("start-on-login")
+                                                .checked(self.start_on_login)
+                                                .on_click(cx.listener(
+                                                    |this, checked: &bool, _, cx| {
+                                                        this.start_on_login = *checked;
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        ),
+                                ),
                             )
                             .child(
                                 v_flex()
@@ -1648,6 +1830,16 @@ fn format_eta(seconds: f64) -> String {
 }
 
 fn main() {
+    let kill = std::env::args()
+        .skip(1)
+        .any(|arg| arg == "kill" || arg == "--kill");
+    if !acquire_single_instance() {
+        notify_running(if kill { b"KILL" } else { b"SHOW" });
+        return;
+    }
+    if kill {
+        return;
+    }
     gpui_kit::application().run(|cx: &mut App| {
         gpui_kit::init(cx);
         gpui_kit::component::theme::Theme::change(
@@ -1672,6 +1864,11 @@ fn main() {
             cx,
             |window, cx| {
                 force_dark_caption(window);
+                if let Ok(handle) = HasWindowHandle::window_handle(window)
+                    && let RawWindowHandle::Win32(win32) = handle.as_raw()
+                {
+                    MAIN_WINDOW.store(win32.hwnd.get(), Ordering::Relaxed);
+                }
                 window.defer(cx, |window, _| force_dark_caption(window));
                 let (view, rx) = AppView::new(window, cx);
                 rx_slot = Some(rx);
@@ -1698,8 +1895,10 @@ fn main() {
                         AppView::apply_bot_usernames(app, usernames)
                     }
                     UiEvent::BotsReady(clients) => AppView::apply_bots_ready(app, clients),
+                    UiEvent::PoolReady(pool) => AppView::apply_pool_ready(app, pool),
+                    UiEvent::ShowWindow => AppView::apply_show_window(app),
+                    UiEvent::Shutdown => AppView::apply_shutdown(app),
                     UiEvent::Notice(message) => AppView::apply_notice(app, message),
-                    UiEvent::PauseTx(id, pause_tx) => AppView::apply_pause_tx(app, id, pause_tx),
                 });
             }
         })
