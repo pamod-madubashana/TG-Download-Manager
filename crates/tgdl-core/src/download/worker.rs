@@ -117,9 +117,9 @@ impl WorkerStats {
         self.record_error();
         match error {
             FetchError::FloodWait(delay) => self.set_flood_wait(*delay),
-            FetchError::FileRefExpired | FetchError::Transient(_) => {
-                self.set_state(WorkerState::Reconnecting)
-            }
+            FetchError::FileRefExpired
+            | FetchError::AuthKeyUnregistered
+            | FetchError::Transient(_) => self.set_state(WorkerState::Reconnecting),
             FetchError::Fatal(_) => self.set_state(WorkerState::Unavailable),
         }
     }

@@ -541,6 +541,7 @@ impl AppView {
     }
 
     fn apply_failed(cx: &mut App, id: usize, err: String) {
+        tracing::error!(id, error = %err, "ui: download failed");
         AppViews::update(cx, |view, cx| {
             if let Some(row) = view.downloads.iter_mut().find(|r| r.id == id) {
                 row.status = Status::Failed;
@@ -644,33 +645,58 @@ impl AppView {
     }
 
     fn toggle_pause(&mut self, id: usize, cx: &mut Context<Self>) {
-        if let Some(row) = self.downloads.iter_mut().find(|r| r.id == id) {
-            if row.status == Status::Completed || row.status == Status::Failed {
-                return;
+        let Some(row) = self.downloads.iter_mut().find(|r| r.id == id) else {
+            return;
+        };
+        if row.status == Status::Completed {
+            return;
+        }
+        if row.status == Status::Failed {
+            let link = row.url.to_string();
+            let out = self.config.download.output_dir.clone();
+            self.status = "Retrying download".into();
+            self.launch_download(id, link, out, cx, false);
+            return;
+        }
+        row.paused = !row.paused;
+        let resume = !row.paused;
+        let mut needs_launch = resume && row.pause_tx.is_none();
+        if let Some(tx) = &row.pause_tx {
+            if resume && tx.send(row.paused).is_err() {
+                row.pause_tx = None;
+                needs_launch = true;
             }
-            row.paused = !row.paused;
-            if let Some(tx) = &row.pause_tx {
-                let _ = tx.send(row.paused);
+        }
+        row.status = if row.paused {
+            Status::Paused
+        } else if needs_launch {
+            Status::Queued
+        } else {
+            Status::Downloading
+        };
+        if row.paused {
+            row.speed = 0.0;
+        } else {
+            let now = Instant::now();
+            row.last_at = now;
+            row.speed_samples.clear();
+            row.speed_samples.push_back((now, row.downloaded));
+        }
+        let link = row.url.to_string();
+        let out = self.config.download.output_dir.clone();
+        self.status = if row.paused {
+            "Download paused".into()
+        } else {
+            "Download resumed".into()
+        };
+        self.save_queue();
+        if needs_launch {
+            if self.shared_clients.is_some() {
+                self.launch_download(id, link, out, cx, false);
+                self.status = "Download resumed".into();
+            } else if let Some(row) = self.downloads.iter_mut().find(|r| r.id == id) {
+                row.pending_launch = true;
             }
-            row.status = if row.paused {
-                Status::Paused
-            } else {
-                Status::Downloading
-            };
-            if row.paused {
-                row.speed = 0.0;
-            } else {
-                let now = Instant::now();
-                row.last_at = now;
-                row.speed_samples.clear();
-                row.speed_samples.push_back((now, row.downloaded));
-            }
-            self.status = if row.paused {
-                "Download paused".into()
-            } else {
-                "Download resumed".into()
-            };
-            self.save_queue();
         }
         cx.notify();
     }
@@ -1012,18 +1038,24 @@ async fn run_download(
     manager
         .transition(DownloadState::Probing)
         .map_err(|e| e.to_string())?;
-    let mut sources: Vec<Arc<dyn ChunkSource>> = Vec::new();
+    let mut candidates: Vec<(String, Arc<dyn ChunkSource>)> = Vec::new();
     let mut meta: Option<FileMeta> = None;
     let mut filename = String::from("download.bin");
     for (name, client) in shared.bots() {
-        let source = TelegramSource::resolve_with_request_size(
+        let source = match TelegramSource::resolve_with_request_size(
             client.clone(),
             &link,
             config.chat.access_hash,
             config.request_size_bytes(),
         )
         .await
-        .map_err(|e| format!("resolve({name}): {e}"))?;
+        {
+            Ok(source) => source,
+            Err(error) => {
+                tracing::warn!(bot = %name, error = %error, "ui: source resolve failed");
+                continue;
+            }
+        };
         if meta.is_none() {
             filename = source.file_name.clone();
             meta = Some(FileMeta {
@@ -1032,13 +1064,20 @@ async fn run_download(
                 chunk_size: config.chunk_size_bytes(),
             });
         }
-        sources.push(Arc::new(source));
+        candidates.push((name.to_string(), Arc::new(source)));
     }
     let meta = meta.ok_or("no sources")?;
-    for source in &sources {
-        verify_access(source.as_ref(), meta.size)
-            .await
-            .map_err(|e| format!("access: {e}"))?;
+    let mut sources = Vec::new();
+    for (name, source) in candidates {
+        match verify_access(source.as_ref(), meta.size).await {
+            Ok(()) => sources.push(source),
+            Err(error) => {
+                tracing::warn!(bot = %name, error = %error, "ui: source access check failed");
+            }
+        }
+    }
+    if sources.is_empty() {
+        return Err("no healthy sources".into());
     }
     manager
         .transition(DownloadState::Planning)
@@ -1435,8 +1474,15 @@ impl AppView {
         } else {
             "0 B/s".to_string()
         };
-        let toggle_icon = if row.paused { PLAY_SVG } else { PAUSE_SVG };
-        let can_toggle = matches!(row.status, Status::Downloading | Status::Paused);
+        let toggle_icon = if row.paused || row.status == Status::Failed {
+            PLAY_SVG
+        } else {
+            PAUSE_SVG
+        };
+        let can_toggle = matches!(
+            row.status,
+            Status::Downloading | Status::Paused | Status::Failed
+        );
         let progress_pct = if row.size > 0 {
             ((row.downloaded.min(row.size) as f64 / row.size as f64) * 100.0).clamp(0.0, 100.0)
         } else {
@@ -1535,14 +1581,12 @@ impl AppView {
                     .child(size_text),
             )
             .child(
-                v_flex()
+                div()
                     .w(px(84.))
                     .flex_shrink_0()
-                    .justify_center()
-                    .child(div().text_xs().text_color(status_color).child(status_text))
-                    .when(!eta_text.is_empty(), |this| {
-                        this.child(div().text_xs().text_color(rgb(0x8b93a6)).child(eta_text))
-                    }),
+                    .text_xs()
+                    .text_color(status_color)
+                    .child(status_text),
             )
             .child(
                 h_flex()
@@ -1584,13 +1628,20 @@ impl AppView {
                     .child(speed_text),
             )
             .child(
-                div()
+                v_flex()
                     .w(px(96.))
                     .flex_shrink_0()
-                    .text_right()
-                    .text_xs()
-                    .text_color(rgb(0x8b93a6))
-                    .child(row.added_at.clone()),
+                    .justify_center()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x8b93a6))
+                            .child(row.added_at.clone()),
+                    )
+                    .when(!eta_text.is_empty(), |this| {
+                        this.child(div().text_xs().text_color(rgb(0x8b93a6)).child(eta_text))
+                    }),
             )
             .child(
                 div()
@@ -1835,6 +1886,30 @@ fn format_eta(seconds: f64) -> String {
     }
 }
 
+fn init_tracing() {
+    let dir = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("tgdl-ui")
+        .join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("tgdl.log"));
+    let Ok(file) = file else {
+        return;
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(file)
+        .with_ansi(false)
+        .init();
+}
+
 fn main() {
     let kill = std::env::args()
         .skip(1)
@@ -1846,6 +1921,8 @@ fn main() {
     if kill {
         return;
     }
+    init_tracing();
+    tracing::info!("ui: starting");
     gpui_kit::application().run(|cx: &mut App| {
         gpui_kit::init(cx);
         gpui_kit::component::theme::Theme::change(

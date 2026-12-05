@@ -154,7 +154,8 @@ impl TelegramSource {
             return Ok(());
         }
         if name == "AUTH_KEY_UNREGISTERED" {
-            return Err(FetchError::Transient(name.to_string()));
+            tracing::warn!(error = %name, "source: auth key unregistered");
+            return Err(FetchError::AuthKeyUnregistered);
         }
         if r.code == 303
             && let Some(dc) = r.value
@@ -215,6 +216,7 @@ impl TelegramSource {
     ) -> Result<CdnOutcome, FetchError> {
         let mut reuploaded = false;
         let mut hashes_fetched = false;
+        let mut auth_retried = false;
         loop {
             let request = tl::functions::upload::GetCdnFile {
                 file_token: cdn.file_token.clone(),
@@ -224,7 +226,14 @@ impl TelegramSource {
             let response = match self.client.invoke_in_dc(cdn.dc_id, &request).await {
                 Ok(response) => response,
                 Err(e) => {
-                    self.handle_rpc(&e, true, refreshed).await?;
+                    match self.handle_rpc(&e, true, refreshed).await {
+                        Ok(()) => {}
+                        Err(FetchError::AuthKeyUnregistered) if !auth_retried => {
+                            auth_retried = true;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
                     if !self.sync_cdn(&mut cdn).await {
                         return Ok(CdnOutcome::SessionCleared);
                     }
@@ -292,6 +301,7 @@ impl TelegramSource {
         part: RequestPart,
         refreshed: &mut bool,
     ) -> Result<Vec<u8>, FetchError> {
+        let mut auth_retried = false;
         loop {
             let cdn = self.cdn.read().await.clone();
             if let Some(cdn) = cdn {
@@ -341,9 +351,14 @@ impl TelegramSource {
                         hashes,
                     });
                 }
-                Err(e) => {
-                    self.handle_rpc(&e, false, refreshed).await?;
-                }
+                Err(e) => match self.handle_rpc(&e, false, refreshed).await {
+                    Ok(()) => {}
+                    Err(FetchError::AuthKeyUnregistered) if !auth_retried => {
+                        auth_retried = true;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                },
             }
         }
     }
@@ -382,7 +397,9 @@ impl ChunkSource for TelegramSource {
         let mut bytes = Vec::with_capacity(range.length as usize);
         let mut refreshed = false;
         for part in planner.request_parts(0, range) {
-            bytes.extend_from_slice(&self.fetch_part(part, &mut refreshed).await?);
+            let mut part_bytes = self.fetch_part(part, &mut refreshed).await?;
+            part_bytes.truncate(part.length as usize);
+            bytes.extend_from_slice(&part_bytes);
         }
         bytes.truncate(range.length as usize);
         Ok(Bytes::from(bytes))
