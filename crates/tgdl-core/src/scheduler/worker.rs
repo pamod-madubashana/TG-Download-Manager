@@ -111,7 +111,11 @@ pub(super) async fn run(
                     &error,
                 );
             }
-            Err(error @ (FetchError::FileRefExpired | FetchError::Transient(_))) => {
+            Err(
+                error @ (FetchError::FileRefExpired
+                | FetchError::AuthKeyUnregistered
+                | FetchError::Transient(_)),
+            ) => {
                 let attempt = shared.queue.attempts(chunk_idx);
                 worker.stats.record_fetch_error(&error);
                 retry_chunk(

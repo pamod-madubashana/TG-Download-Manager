@@ -7,6 +7,8 @@ pub enum FetchError {
     FloodWait(Duration),
     #[error("file reference expired")]
     FileRefExpired,
+    #[error("auth key unregistered")]
+    AuthKeyUnregistered,
     #[error("transient: {0}")]
     Transient(String),
     #[error("fatal: {0}")]

@@ -4,16 +4,27 @@ use std::time::Instant;
 pub struct Progress {
     pub total: u64,
     downloaded: AtomicU64,
+    baseline: u64,
     per_source: Vec<AtomicU64>,
     start: Instant,
 }
 
 impl Progress {
     pub fn new(total: u64, sources: usize) -> Self {
+        Self::with_baseline(total, sources, 0)
+    }
+
+    pub fn with_baseline(total: u64, sources: usize, baseline: u64) -> Self {
+        let baseline = baseline.min(total);
+        let share = baseline / sources.max(1) as u64;
+        let remainder = baseline % sources.max(1) as u64;
         Self {
             total,
-            downloaded: AtomicU64::new(0),
-            per_source: (0..sources).map(|_| AtomicU64::new(0)).collect(),
+            downloaded: AtomicU64::new(baseline),
+            baseline,
+            per_source: (0..sources)
+                .map(|index| AtomicU64::new(share + u64::from((index as u64) < remainder)))
+                .collect(),
             start: Instant::now(),
         }
     }
@@ -67,6 +78,6 @@ impl Progress {
 
     pub fn speed_bps(&self) -> f64 {
         let elapsed = self.elapsed().as_secs_f64().max(0.001);
-        self.downloaded() as f64 / elapsed
+        self.downloaded().saturating_sub(self.baseline) as f64 / elapsed
     }
 }

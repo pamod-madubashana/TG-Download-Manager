@@ -192,11 +192,15 @@ impl Scheduler {
         let pending: Vec<usize> = (0..plan.chunks.len())
             .filter(|&idx| !journal.is_done(idx as u64))
             .collect();
+        let done_bytes: u64 = (0..plan.chunks.len())
+            .filter(|&idx| journal.is_done(idx as u64))
+            .map(|idx| plan.chunks[idx].length)
+            .sum();
         if pending.is_empty() {
             return Ok(DownloadStats {
                 per_source_bytes: vec![0; sources.len()],
                 elapsed: Duration::ZERO,
-                total_bytes: 0,
+                total_bytes: done_bytes,
             });
         }
 
@@ -234,7 +238,11 @@ impl Scheduler {
                 options.max_attempts,
             ),
             journal: Mutex::new(journal),
-            progress: Arc::new(Progress::new(plan.meta.size, sources.len())),
+            progress: Arc::new(Progress::with_baseline(
+                plan.meta.size,
+                sources.len(),
+                done_bytes,
+            )),
             plan: Arc::new(plan.clone()),
             recovery: recovery.map(Mutex::new),
             recovery_path: options.recovery_path.clone(),

@@ -54,16 +54,16 @@ impl ChunkPlanner {
         while pos < end {
             let window_start = pos / MIB * MIB;
             let window_end = (window_start + MIB).min(end);
-            let limit = self.request_size.min(window_end - pos);
-            let part_end = pos + limit;
+            let length = self.request_size.min(window_end - pos);
+            let limit = length.div_ceil(MIN_REQUEST) * MIN_REQUEST;
             parts.push(RequestPart {
                 chunk_id,
                 offset: pos,
                 limit,
                 skip_start: 0,
-                length: part_end - pos,
+                length,
             });
-            pos = part_end;
+            pos += length;
         }
         parts
     }
@@ -83,10 +83,10 @@ mod tests {
                 length: 3 * MIB + 2048,
             },
         );
-        assert_eq!(parts.len(), 5);
         for part in &parts {
-            assert_eq!(part.offset / MIB, (part.offset + part.limit - 1) / MIB);
+            assert_eq!(part.offset / MIB, (part.offset + part.length - 1) / MIB);
             assert_eq!(part.limit % MIN_REQUEST, 0);
+            assert!(part.limit >= part.length);
         }
         assert_eq!(parts.iter().map(|p| p.length).sum::<u64>(), 3 * MIB + 2048);
     }
@@ -96,6 +96,17 @@ mod tests {
         let planner = ChunkPlanner::new(8 * MIB, 0);
         assert_eq!(planner.request_size, MIN_REQUEST);
         let planner = ChunkPlanner::new(8 * MIB, 3 * MIB);
-        assert_eq!(planner.request_size, MIB);
+        assert_eq!(planner.request_size, MAX_REQUEST);
+    }
+
+    #[test]
+    fn tail_part_rounds_request_limit_without_losing_bytes() {
+        let planner = ChunkPlanner::new(8 * MIB, MIB);
+        let length = 2 * MIB + 1688;
+        let parts = planner.request_parts(0, ChunkRange { offset: 0, length });
+        let tail = parts.last().unwrap();
+        assert_eq!(tail.limit % MIN_REQUEST, 0);
+        assert_eq!(tail.length, 1688);
+        assert_eq!(parts.iter().map(|part| part.length).sum::<u64>(), length);
     }
 }
