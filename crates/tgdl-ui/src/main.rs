@@ -1581,7 +1581,7 @@ impl Render for AppView {
                             .child(div().w(px(30.)).child("#"))
                             .child(div().flex_1().min_w(px(200.)).child("Name"))
                             .child(div().w(px(90.)).text_center().child("Size"))
-                            .child(div().w(px(90.)).child("Status"))
+                            .child(div().w(px(90.)).text_center().child("Status"))
                             .child(
                                 div()
                                     .w(px(110.))
@@ -1666,7 +1666,7 @@ impl AppView {
         let outline_variant = rgb(0x26303d);
         let row_id = row.id;
         let is_selected = self.selected_row == Some(row_id);
-        let (status_text, _status_color, chip_bg, chip_text_color) = match row.status {
+        let (status_text, _status_color, _chip_bg, chip_text_color) = match row.status {
             Status::Completed => (
                 "Completed",
                 on_success_container,
@@ -1742,7 +1742,7 @@ impl AppView {
                 s.bg(primary_container).text_color(on_primary_container)
             })
             .when(!is_selected, |s| s.hover(|s| s.bg(surface_container_high)))
-            .child(
+.child(
                 Button::new(("row-select", row_id))
                     .ghost()
                     .xsmall()
@@ -1840,10 +1840,6 @@ impl AppView {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .h(px(6.))
-                            .px_2()
-                            .rounded_full()
-                            .bg(chip_bg)
                             .text_color(chip_text_color)
                             .child(
                                 div()
@@ -1902,7 +1898,7 @@ impl AppView {
                     .text_color(on_surface_variant)
                     .child(speed_text),
             )
-            .child(
+.child(
                 div()
                     .w(px(110.))
                     .flex_shrink_0()
@@ -1919,6 +1915,7 @@ impl AppView {
                         },
                     ),
             )
+            .child(div().w(px(20.)))
     }
 
     fn render_chunk_panel(
