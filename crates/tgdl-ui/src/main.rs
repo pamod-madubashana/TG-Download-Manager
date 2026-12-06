@@ -1589,7 +1589,7 @@ impl Render for AppView {
                                     .child("Progress"),
                             )
                             .child(div().w(px(90.)).text_center().child("Download"))
-                            .child(div().w(px(110.)).text_center().child("Added / ETA"))
+                            .child(div().w(px(110.)).text_center().child("Added"))
                             .child(div().w(px(20.))),
                     )
                     .child(
@@ -1837,17 +1837,21 @@ impl AppView {
                     .flex_shrink_0()
                     .items_center()
                     .justify_center()
-                    .h(px(6.))
-                    .px_2()
-                    .rounded_full()
-                    .bg(chip_bg)
-                    .text_color(chip_text_color)
                     .child(
                         div()
-                            .text_xs()
-                            .font_medium()
+                            .flex_shrink_0()
+                            .h(px(6.))
+                            .px_2()
+                            .rounded_full()
+                            .bg(chip_bg)
                             .text_color(chip_text_color)
-                            .child(status_text),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(chip_text_color)
+                                    .child(status_text),
+                            ),
                     ),
             )
             .child(
