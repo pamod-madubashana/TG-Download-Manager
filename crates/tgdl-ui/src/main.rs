@@ -30,6 +30,7 @@ use tgdl_core::{
     Scheduler, SchedulerOptions, set_start_on_login,
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio_util::sync::CancellationToken;
 
 const CHEVRON_DOWN_SVG: &[u8] = include_bytes!("../assets/icons/chevron-down.svg");
 const FOLDER_SVG: &[u8] = include_bytes!("../assets/icons/folder.svg");
@@ -206,12 +207,14 @@ struct DownloadRow {
     per_source: Vec<u64>,
     last_bytes: u64,
     last_at: Instant,
-    speed_samples: VecDeque<(Instant, u64)>,
+    speed_sample_bytes: u64,
+    speed_sample_at: Instant,
     added_at: SharedString,
+    eta_text: SharedString,
     completed_at: Option<SharedString>,
     path: SharedString,
     paused: bool,
-    pause_tx: Option<tokio::sync::watch::Sender<bool>>,
+    cancel_token: Option<CancellationToken>,
     pending_launch: bool,
 }
 
@@ -235,12 +238,14 @@ impl DownloadRow {
             per_source: Vec::new(),
             last_bytes: 0,
             last_at: now,
-            speed_samples: std::collections::VecDeque::from([(now, 0u64)]),
+            speed_sample_bytes: 0,
+            speed_sample_at: now,
             added_at: added_at_label().into(),
+            eta_text: "".into(),
             completed_at: None,
             path: "".into(),
             paused: false,
-            pause_tx: None,
+            cancel_token: None,
             pending_launch: false,
         }
     }
@@ -267,12 +272,14 @@ impl DownloadRow {
             per_source: record.per_source,
             last_bytes: record.downloaded,
             last_at: now,
-            speed_samples: std::collections::VecDeque::from([(now, record.downloaded)]),
+            speed_sample_bytes: record.downloaded,
+            speed_sample_at: now,
             added_at: record.added_at.into(),
+            eta_text: "".into(),
             completed_at: record.completed_at.map(Into::into),
             path: record.path.into(),
             paused,
-            pause_tx: None,
+            cancel_token: None,
             pending_launch: !terminal && !paused,
         }
     }
@@ -486,13 +493,10 @@ impl AppView {
     fn apply_progress(cx: &mut App, id: usize, update: ProgressUpdate) {
         AppViews::update(cx, |view, cx| {
             if let Some(row) = view.downloads.iter_mut().find(|r| r.id == id) {
-                let now = Instant::now();
-                row.speed_samples.push_back((now, update.downloaded));
-                while row.speed_samples.front().is_some_and(|(t, _)| {
-                    now.duration_since(*t) > std::time::Duration::from_secs(6)
-                }) {
-                    row.speed_samples.pop_front();
+                if row.paused {
+                    return;
                 }
+                let now = Instant::now();
                 if update.downloaded > row.last_bytes {
                     row.last_bytes = update.downloaded;
                     row.last_at = now;
@@ -502,6 +506,18 @@ impl AppView {
                 row.per_source = update.per_source;
                 if !row.paused {
                     row.status = Status::Downloading;
+                }
+                if row.size > row.downloaded {
+                    let eta = if row.speed > 0.0 {
+                        format_eta((row.size - row.downloaded) as f64 / row.speed)
+                    } else {
+                        "--".to_string()
+                    };
+                    if row.eta_text != eta {
+                        row.eta_text = eta.into();
+                    }
+                } else if !row.eta_text.is_empty() {
+                    row.eta_text = "".into();
                 }
             }
             cx.notify();
@@ -516,8 +532,8 @@ impl AppView {
                 if matches!(row.status, Status::Queued | Status::Resolving) {
                     row.status = Status::Downloading;
                     row.last_at = Instant::now();
-                    row.speed_samples.clear();
-                    row.speed_samples.push_back((row.last_at, row.downloaded));
+                    row.speed_sample_bytes = row.downloaded;
+                    row.speed_sample_at = Instant::now();
                 }
             }
             view.save_queue();
@@ -541,13 +557,19 @@ impl AppView {
     }
 
     fn apply_failed(cx: &mut App, id: usize, err: String) {
-        tracing::error!(id, error = %err, "ui: download failed");
         AppViews::update(cx, |view, cx| {
             if let Some(row) = view.downloads.iter_mut().find(|r| r.id == id) {
+                if row.paused {
+                    row.status = Status::Paused;
+                    row.speed = 0.0;
+                    cx.notify();
+                    return;
+                }
+                tracing::error!(id, error = %err, "ui: download failed");
                 row.status = Status::Failed;
                 row.speed = 0.0;
+                view.status = err.into();
             }
-            view.status = err.into();
             view.save_queue();
             cx.notify();
         });
@@ -558,7 +580,7 @@ impl AppView {
             let out = view.config.download.output_dir.clone();
             let id = view.enqueue(file.link.clone(), Some(file.name.clone()));
             view.status = format!("Queued {}", file.name).into();
-            view.launch_download(id, file.link, out, cx, false);
+            view.launch_download(id, file.link, out, cx);
             cx.notify();
         });
     }
@@ -604,14 +626,14 @@ impl AppView {
         AppViews::update(cx, |view, cx| {
             view.shared_clients = Some(clients);
             let out = view.config.download.output_dir.clone();
-            let pending: Vec<(usize, String, bool)> = view
+            let pending: Vec<(usize, String)> = view
                 .downloads
                 .iter()
                 .filter(|row| row.pending_launch)
-                .map(|row| (row.id, row.url.to_string(), row.paused))
+                .map(|row| (row.id, row.url.to_string()))
                 .collect();
-            for (id, link, paused) in pending {
-                view.launch_download(id, link, out.clone(), cx, paused);
+            for (id, link) in pending {
+                view.launch_download(id, link, out.clone(), cx);
             }
             view.save_queue();
             cx.notify();
@@ -651,53 +673,33 @@ impl AppView {
         if row.status == Status::Completed {
             return;
         }
-        if row.status == Status::Failed {
-            let link = row.url.to_string();
-            let out = self.config.download.output_dir.clone();
-            self.status = "Retrying download".into();
-            self.launch_download(id, link, out, cx, false);
-            return;
-        }
-        row.paused = !row.paused;
-        let resume = !row.paused;
-        let mut needs_launch = resume && row.pause_tx.is_none();
-        if let Some(tx) = &row.pause_tx {
-            if resume && tx.send(row.paused).is_err() {
-                row.pause_tx = None;
-                needs_launch = true;
-            }
-        }
-        row.status = if row.paused {
-            Status::Paused
-        } else if needs_launch {
-            Status::Queued
-        } else {
-            Status::Downloading
-        };
-        if row.paused {
-            row.speed = 0.0;
-        } else {
-            let now = Instant::now();
-            row.last_at = now;
-            row.speed_samples.clear();
-            row.speed_samples.push_back((now, row.downloaded));
-        }
         let link = row.url.to_string();
         let out = self.config.download.output_dir.clone();
-        self.status = if row.paused {
-            "Download paused".into()
-        } else {
-            "Download resumed".into()
-        };
-        self.save_queue();
-        if needs_launch {
-            if self.shared_clients.is_some() {
-                self.launch_download(id, link, out, cx, false);
-                self.status = "Download resumed".into();
-            } else if let Some(row) = self.downloads.iter_mut().find(|r| r.id == id) {
-                row.pending_launch = true;
-            }
+        if row.status == Status::Failed || row.paused {
+            row.paused = false;
+            row.cancel_token = None;
+            let now = Instant::now();
+            row.last_at = now;
+            row.speed_sample_bytes = row.downloaded;
+            row.speed_sample_at = now;
+            self.status = if row.status == Status::Failed {
+                "Retrying download".into()
+            } else {
+                "Download resumed".into()
+            };
+            self.save_queue();
+            self.launch_download(id, link, out, cx);
+            return;
         }
+        row.paused = true;
+        if let Some(token) = &row.cancel_token {
+            token.cancel();
+        }
+        row.status = Status::Paused;
+        row.speed = 0.0;
+        tracing::info!(id, "ui: pause requested");
+        self.status = "Download paused".into();
+        self.save_queue();
         cx.notify();
     }
 
@@ -710,28 +712,45 @@ impl AppView {
                     continue;
                 }
                 let idle = now.duration_since(row.last_at).as_secs_f64();
-                let inst = match (
-                    row.speed_samples.front().copied(),
-                    row.speed_samples.back().copied(),
-                ) {
-                    (Some((t0, b0)), Some((t1, b1))) if t1 > t0 && b1 >= b0 => {
-                        (b1 - b0) as f64 / t1.duration_since(t0).as_secs_f64()
-                    }
-                    _ => 0.0,
+                let elapsed = now
+                    .duration_since(row.speed_sample_at)
+                    .as_secs_f64()
+                    .max(0.001);
+                let inst = if elapsed >= 0.5 {
+                    (row.downloaded as f64 - row.speed_sample_bytes as f64) / elapsed
+                } else {
+                    row.speed
                 };
-                let target = if idle >= 3.0 { 0.0 } else { inst };
+                if elapsed >= 0.5 {
+                    row.speed_sample_bytes = row.downloaded;
+                    row.speed_sample_at = now;
+                }
+                let target = if idle >= 8.0 { 0.0 } else { inst };
                 let new_speed = if row.speed <= 0.0 {
                     target
+                } else if target < row.speed {
+                    row.speed * 0.60 + target * 0.40
                 } else {
-                    row.speed * 0.82 + target * 0.18
+                    row.speed * 0.92 + target * 0.08
                 };
-                let new_speed = if new_speed < 512.0 && target < 512.0 {
-                    0.0
-                } else {
-                    new_speed
-                };
-                if (new_speed - row.speed).abs() > 256.0 || (new_speed == 0.0 && row.speed > 0.0) {
+                let speed_changed =
+                    (new_speed - row.speed).abs() > 256.0 || (new_speed == 0.0 && row.speed > 0.0);
+                if speed_changed {
                     row.speed = new_speed;
+                    changed = true;
+                }
+                if row.size > row.downloaded {
+                    let eta = if new_speed > 0.0 {
+                        format_eta((row.size - row.downloaded) as f64 / new_speed)
+                    } else {
+                        "--".to_string()
+                    };
+                    if row.eta_text != eta {
+                        row.eta_text = eta.into();
+                        changed = true;
+                    }
+                } else if !row.eta_text.is_empty() {
+                    row.eta_text = "".into();
                     changed = true;
                 }
             }
@@ -765,14 +784,7 @@ impl AppView {
         id
     }
 
-    fn launch_download(
-        &mut self,
-        id: usize,
-        link: String,
-        out: String,
-        cx: &mut Context<Self>,
-        initial_paused: bool,
-    ) {
+    fn launch_download(&mut self, id: usize, link: String, out: String, cx: &mut Context<Self>) {
         if link.trim().is_empty() {
             self.status = "Queued message has no link".into();
             cx.notify();
@@ -788,27 +800,19 @@ impl AppView {
             cx.notify();
             return;
         };
-        let (pause_tx, pause_rx) = tokio::sync::watch::channel(initial_paused);
+        let cancel_token = CancellationToken::new();
         if let Some(row) = self.downloads.iter_mut().find(|r| r.id == id) {
-            row.paused = initial_paused;
+            row.paused = false;
             row.pending_launch = false;
-            row.pause_tx = Some(pause_tx);
-            row.status = if initial_paused {
-                Status::Paused
-            } else {
-                Status::Resolving
-            };
+            row.cancel_token = Some(cancel_token.clone());
+            row.status = Status::Resolving;
         }
-        self.status = if initial_paused {
-            "Download paused".into()
-        } else {
-            "Resolving file...".into()
-        };
+        self.status = "Resolving file...".into();
         self.save_queue();
         let cfg = (*self.config).clone();
         let tx = self.event_tx.clone();
         runtime().spawn(async move {
-            match run_download(cfg, shared, link, out, id, tx.clone(), pause_rx).await {
+            match run_download(cfg, shared, link, out, id, tx.clone(), cancel_token).await {
                 Ok(path) => {
                     let _ = tx.send(UiEvent::Done(id, path));
                 }
@@ -1026,7 +1030,7 @@ async fn run_download(
     out: String,
     id: usize,
     tx: UnboundedSender<UiEvent>,
-    pause_rx: tokio::sync::watch::Receiver<bool>,
+    cancel: CancellationToken,
 ) -> Result<String, String> {
     let mut manager = DownloadManager::new(ManagerOptions {
         retry_base: std::time::Duration::from_millis(50),
@@ -1114,7 +1118,7 @@ async fn run_download(
         max_global_concurrency: config.download.max_global_concurrency.max(1),
         progress_tx: Some(ptx),
         recovery_path: Some(part.with_extension("state")),
-        pause: Some(pause_rx),
+        cancellation: Some(cancel),
         ..Default::default()
     };
     manager
@@ -1489,12 +1493,6 @@ impl AppView {
             0.0
         };
         let progress_label = format!("{}%", progress_pct.round() as u64);
-        let eta_text =
-            if row.status == Status::Downloading && row.speed > 1.0 && row.size > row.downloaded {
-                format_eta((row.size - row.downloaded) as f64 / row.speed)
-            } else {
-                String::new()
-            };
         let bar_fill =
             (112.0 * progress_pct / 100.0).max(if progress_pct > 0.0 { 2.0 } else { 0.0 }) as f32;
 
@@ -1628,20 +1626,21 @@ impl AppView {
                     .child(speed_text),
             )
             .child(
-                v_flex()
+                div()
                     .w(px(96.))
                     .flex_shrink_0()
-                    .justify_center()
-                    .items_center()
+                    .text_center()
+                    .text_xs()
+                    .text_color(rgb(0x8b93a6))
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0x8b93a6))
-                            .child(row.added_at.clone()),
-                    )
-                    .when(!eta_text.is_empty(), |this| {
-                        this.child(div().text_xs().text_color(rgb(0x8b93a6)).child(eta_text))
-                    }),
+                        if matches!(row.status, Status::Downloading | Status::Paused)
+                            && !row.eta_text.is_empty()
+                        {
+                            row.eta_text.to_string()
+                        } else {
+                            row.added_at.to_string()
+                        },
+                    ),
             )
             .child(
                 div()
