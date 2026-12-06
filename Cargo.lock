@@ -7343,6 +7343,7 @@ dependencies = [
  "tgdl-cli",
  "tgdl-core",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]
