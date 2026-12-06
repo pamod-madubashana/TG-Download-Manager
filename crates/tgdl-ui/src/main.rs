@@ -5,10 +5,10 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Icon, Sizable as _, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     App, Bounds, Context, Entity, Render, SharedString, Window, WindowBounds, WindowControlArea,
-    WindowOptions, div, prelude::*, px, rgb, size,
+    WindowOptions, TitlebarOptions, div, prelude::*, px, rgb, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ffi::OsStr;
@@ -33,7 +33,6 @@ use tokio_util::sync::CancellationToken;
 
 const CHEVRON_DOWN_SVG: &[u8] = include_bytes!("../assets/icons/chevron-down.svg");
 const FOLDER_SVG: &[u8] = include_bytes!("../assets/icons/folder.svg");
-const MORE_VERTICAL_SVG: &[u8] = include_bytes!("../assets/icons/more-vertical.svg");
 const PAUSE_SVG: &[u8] = include_bytes!("../assets/icons/pause.svg");
 const PLAY_SVG: &[u8] = include_bytes!("../assets/icons/play.svg");
 const PAPER_PLANE_SVG: &[u8] = include_bytes!("../assets/icons/paper-plane.svg");
@@ -333,6 +332,9 @@ struct AppView {
     start_on_login: bool,
     listener_started: bool,
     status: SharedString,
+    selected_row: Option<usize>,
+    bots_popover_open: bool,
+    chunk_panel_collapsed: bool,
     bot_usernames: Vec<String>,
     shared_clients: Option<SharedClients>,
     pools: Vec<Arc<BotPool>>,
@@ -477,6 +479,9 @@ impl AppView {
             start_on_login: config.start_on_login,
             listener_started: false,
             status: initial_status.into(),
+            selected_row: None,
+            bots_popover_open: false,
+            chunk_panel_collapsed: false,
             bot_usernames: Vec::new(),
             shared_clients: None,
             pools: Vec::new(),
@@ -1126,15 +1131,19 @@ async fn run_download(
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = rgb(0x0b0d14);
-        let surface = rgb(0x11141c);
-        let raised = rgb(0x161a23);
-        let border = rgb(0x232836);
-        let muted = rgb(0x8b93a6);
-        let text = rgb(0xeef0f5);
-        let secondary = rgb(0xa3a9b8);
-        let accent = rgb(0x5aa9e6);
-        let chat_linked = self.config.chat.chat_id.is_some();
+        let surface_lowest = rgb(0x0a0e13);
+        let surface = rgb(0x0f141a);
+        let surface_container_low = rgb(0x141a22);
+        let surface_container = rgb(0x19202a);
+        let surface_container_high = rgb(0x212936);
+        let surface_container_highest = rgb(0x2a3444);
+        let primary = rgb(0x2aabee);
+        let success = rgb(0x22c55e);
+        let primary_container = rgb(0x0f3448);
+        let on_primary_container = rgb(0x89ceff);
+        let on_surface = rgb(0xe6edf3);
+        let on_surface_variant = rgb(0x9ba6b2);
+        let outline_variant = rgb(0x26303d);
         let bot_count = self.bot_token_inputs.len();
         let chat_title = self
             .config
@@ -1142,56 +1151,43 @@ impl Render for AppView {
             .title
             .clone()
             .unwrap_or_else(|| "Chat".to_string());
-        let bot_names = if self.bot_usernames.is_empty() {
-            format!("{bot_count} bot(s) in chat")
-        } else {
-            self.bot_usernames
-                .iter()
-                .map(|name| format!("@{name}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let chat_meta = if chat_linked {
-            bot_names
-        } else {
-            format!("Not linked - {bot_names}")
-        };
-
         div()
             .flex()
             .flex_col()
             .size_full()
-            .bg(bg)
-            .text_color(text)
+            .bg(surface_lowest)
+            .text_color(on_surface)
             .child(
                 h_flex()
-                    .h(px(32.))
+                    .h(px(36.))
                     .flex_shrink_0()
-                    .bg(rgb(0x10131b))
-                    .px_3()
+                    .bg(surface_container_low)
+                    .border_b_1()
+                    .border_color(outline_variant)
+                    .px_2()
                     .gap_2()
+                    .items_center()
+                    .window_control_area(WindowControlArea::Drag)
                     .child(
                         div()
                             .flex()
                             .flex_1()
                             .items_center()
                             .gap_2()
-                            .window_control_area(WindowControlArea::Drag)
                             .child(
                                 div()
-                                    .size(px(20.))
-                                    .rounded(px(6.))
-                                    .bg(rgb(0x1b2b3d))
+                                    .size(px(5.))
+                                    .rounded_full()
+                                    .bg(primary)
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .text_color(accent)
-                                    .child(Icon::default().data(PAPER_PLANE_SVG).size(px(12.))),
+                                    .justify_center(),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(text)
+                                    .font_medium()
+                                    .text_color(on_surface)
                                     .child("TG Download Manager"),
                             ),
                     )
@@ -1200,7 +1196,7 @@ impl Render for AppView {
                             .icon(Icon::default().data(SETTINGS_SVG).size(px(14.)))
                             .ghost()
                             .xsmall()
-                            .text_color(text)
+                            .text_color(on_surface_variant)
                             .accessibility_label("Settings")
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.show_settings = true;
@@ -1212,7 +1208,7 @@ impl Render for AppView {
                             .icon(Icon::default().data(WINDOW_MINIMIZE_SVG).size(px(14.)))
                             .ghost()
                             .xsmall()
-                            .text_color(text)
+                            .text_color(on_surface_variant)
                             .accessibility_label("Minimize")
                             .on_click(cx.listener(|_, _, window, cx| {
                                 window.minimize_window();
@@ -1232,7 +1228,7 @@ impl Render for AppView {
                             )
                             .ghost()
                             .xsmall()
-                            .text_color(text)
+                            .text_color(on_surface_variant)
                             .accessibility_label(if window.is_maximized() {
                                 "Restore"
                             } else {
@@ -1248,7 +1244,7 @@ impl Render for AppView {
                             .icon(Icon::default().data(WINDOW_CLOSE_SVG).size(px(14.)))
                             .ghost()
                             .xsmall()
-                            .text_color(text)
+                            .text_color(on_surface_variant)
                             .accessibility_label("Close")
                             .on_click(cx.listener(|this, _, window, _cx| {
                                 this.save_queue();
@@ -1268,42 +1264,66 @@ impl Render for AppView {
                 h_flex()
                     .h(px(48.))
                     .flex_shrink_0()
-                    .px_4()
+                    .px_2()
                     .gap_2()
                     .bg(surface)
                     .border_b_1()
-                    .border_color(border)
+                    .border_color(outline_variant)
+                    .items_center()
                     .child(
                         div()
-                            .id("select")
-                            .h(px(32.))
-                            .px_2()
+                            .id("queue-menu")
+                            .h(px(28.))
+.w(px(28.))
+                            .flex_shrink_0()
+                            .rounded(px(2.))
+                            .bg(surface_container)
+                            .border_1()
+                            .border_color(outline_variant)
                             .flex()
                             .items_center()
-                            .gap_1()
-                            .rounded(px(8.))
-                            .bg(raised)
-                            .border_1()
-                            .border_color(border)
-                            .text_sm()
-                            .text_color(secondary)
+                            .justify_center()
+                            .text_color(on_surface_variant)
                             .child(Icon::default().data(CHEVRON_DOWN_SVG).xsmall())
                             .on_click(cx.listener(|_this, _, _window, cx| cx.notify())),
                     )
                     .child(
                         div()
+                            .flex()
+                            .items_center()
+                            .h(px(28.))
+                            .max_w(px(220.))
+                            .px_2()
+                            .rounded(px(6.))
+                            .bg(surface_container_low)
+                            .border_1()
+                            .border_color(outline_variant)
+                            .flex_shrink_0()
+                            .child(div().size(px(2.)).rounded_full().bg(primary))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(on_surface)
+                                    .truncate()
+                                    .child(chat_title.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
                             .id("newest")
-                            .h(px(32.))
-                            .px_3()
+                            .h(px(28.))
+                            .px_2()
                             .flex()
                             .items_center()
                             .gap_1()
-                            .rounded(px(8.))
-                            .bg(raised)
+                            .rounded(px(6.))
+                            .bg(surface_container)
                             .border_1()
-                            .border_color(border)
-                            .text_sm()
-                            .text_color(secondary)
+                            .border_color(outline_variant)
+                            .text_xs()
+                            .font_medium()
+                            .text_color(on_surface_variant)
                             .child("Newest")
                             .child(Icon::default().data(CHEVRON_DOWN_SVG).xsmall())
                             .on_click(cx.listener(|_this, _, _window, cx| cx.notify())),
@@ -1311,17 +1331,18 @@ impl Render for AppView {
                     .child(
                         div()
                             .id("allmedia")
-                            .h(px(32.))
-                            .px_3()
+                            .h(px(28.))
+                            .px_2()
                             .flex()
                             .items_center()
                             .gap_1()
-                            .rounded(px(8.))
-                            .bg(raised)
+                            .rounded(px(6.))
+                            .bg(surface_container)
                             .border_1()
-                            .border_color(border)
-                            .text_sm()
-                            .text_color(secondary)
+                            .border_color(outline_variant)
+                            .text_xs()
+                            .font_medium()
+                            .text_color(on_surface_variant)
                             .child("All media")
                             .child(Icon::default().data(CHEVRON_DOWN_SVG).xsmall())
                             .on_click(cx.listener(|_this, _, _window, cx| cx.notify())),
@@ -1329,16 +1350,211 @@ impl Render for AppView {
                     .child(div().flex_1())
                     .child(
                         div()
-                            .w(px(232.))
-                            .h(px(32.))
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .rounded(px(8.))
-                            .bg(raised)
+                            .relative()
+                            .w(px(52.))
+                            .h(px(28.))
+                            .flex_shrink_0()
+                            .child(
+                                Input::new(&self.search_input)
+                                    .appearance(false)
+                                    .text_xs()
+                                    .w_full()
+                                    .h_full()
+                                    .bg(surface_container)
+                                    .border_1()
+                                    .border_color(outline_variant)
+                                    .rounded(px(6.))
+                                    .pl_2()
+                                    .pr_7()
+                                    .text_color(on_surface),
+                            )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .right_2()
+                                            .top_1_2()
+                                            .text_xs()
+                                            .text_color(on_surface_variant)
+                                            .child("🔍"),
+                                    ),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .child(
+                                Button::new("bots-toggle")
+                                    .h(px(28.))
+                                    .px_2()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .rounded(px(6.))
+                                    .bg(if self.bots_popover_open {
+                                        surface_container_high
+                                    } else {
+                                        surface_container
+                                    })
+                                    .border_1()
+                                    .border_color(if self.bots_popover_open {
+                                        primary
+                                    } else {
+                                        outline_variant
+                                    })
+                                    .text_color(on_surface)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .size(px(3.5))
+                                                    .rounded_full()
+                                                    .bg(primary)
+                                                    .border_1()
+                                                    .border_color(surface),
+                                            )
+                                            .child(
+                                                div()
+                                                    .size(px(3.5))
+                                                    .rounded_full()
+                                                    .bg(success)
+                                                    .border_1()
+                                                    .border_color(surface),
+                                            )
+                                            .child(
+                                                div()
+                                                    .size(px(3.5))
+                                                    .rounded_full()
+                                                    .bg(surface_container_highest)
+                                                    .border_1()
+                                                    .border_color(surface),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(on_surface)
+                                            
+                                            .child(format!("Bots {}", bot_count)),
+                                    )
+                                    .child(
+                                        div()
+                                            .size(px(2.))
+                                            .rounded_full()
+                                            .bg(success),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.bots_popover_open = !this.bots_popover_open;
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(self.bots_popover_open, |this| {
+                                let popover = div()
+                                    .absolute()
+                                    .right_0()
+                                    .top_10()
+                                    .w(px(80.))
+                                    .rounded(px(8.))
+                                    .bg(surface_container)
+                                    .border_1()
+                                    .border_color(outline_variant)
+                                    .shadow_2xl()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .px_3()
+                                            .py_2()
+                                            .border_b_1()
+                                            .border_color(outline_variant)
+                                            .bg(surface_container_high)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .text_color(on_surface)
+                                                    .child("Connected Bots"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(on_primary_container)
+                                                    
+                                                    .child(format!(
+                                                        "{} online",
+                                                        bot_count.saturating_sub(1)
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("bots-list")
+                                            .max_h(px(64.))
+                                .overflow_y_scroll()
+                                .child(
+                                                v_flex()
+                                                    .gap_2()
+                                                    .px_3()
+                                                    .py_2()
+                                                    .children(
+                                                        self.bot_usernames
+                                                            .iter()
+                                                            .map(|name| {
+                                                                h_flex()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .px_3()
+                                                                    .py_2()
+                                                                    .rounded(px(6.))
+                                                                    .bg(surface_container_high)
+                                                                    .child(
+                                                                        div()
+                                                                            .size(px(4.))
+                                                                            .rounded_full()
+                                                                            .bg(primary),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .text_color(on_surface)
+                                                                            .truncate()
+                                                                            .child(format!("@{name}")),
+                                                                    )
+                                                            }),
+                                                    ),
+                                            ),
+                                    );
+                                this.child(popover)
+                            }),
+                    )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .h(px(28.))
+                                    .px_2()
+                                    .rounded_full()
+                                    .bg(primary_container)
                             .border_1()
-                            .border_color(border)
-                            .child(Input::new(&self.search_input).appearance(false).text_sm()),
+                            .border_color(outline_variant)
+                            .child(
+                                div()
+                                    .size(px(2.))
+                                    .rounded_full()
+                                    .bg(primary)
+                                    )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(on_primary_container)
+                                    
+                                    .child(format!("Downloading {}", self.status)),
+                            ),
                     ),
             )
             .child(
@@ -1347,62 +1563,34 @@ impl Render for AppView {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .px_4()
+                    .px_2()
                     .pb_3()
                     .child(
                         h_flex()
-                            .h(px(40.))
+                            .h(px(32.))
                             .flex_shrink_0()
                             .items_center()
                             .gap_2()
                             .px_2()
+                            .bg(surface_container_low)
                             .border_b_1()
-                            .border_color(border)
-                            .child(
-                                div()
-                                    .w(px(8.))
-                                    .h(px(8.))
-                                    .flex_shrink_0()
-                                    .rounded(px(4.))
-                                    .bg(if chat_linked { accent } else { muted }),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(text)
-                                    .child(chat_title.clone()),
-                            )
-                            .child(div().text_xs().text_color(muted).child(chat_meta.clone()))
-                            .child(div().flex_1())
-                            .child(div().text_xs().text_color(muted).child(self.status.clone())),
-                    )
-                    .child(
-                        h_flex()
-                            .h(px(28.))
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap_2()
-                            .px_2()
-                            .bg(rgb(0x0e1118))
+                            .border_color(outline_variant)
                             .text_xs()
-                            .text_color(muted)
-                            .child(div().w(px(16.)))
-                            .child(div().w(px(18.)))
-                            .child(div().w(px(24.)).child("#"))
-                            .child(div().flex_1().min_w(px(160.)).child("Name"))
-                            .child(div().w(px(112.)).mr_2().text_center().child("Size"))
-                            .child(div().w(px(84.)).child("Status"))
+                            .text_color(on_surface_variant)
+                            .child(div().w(px(30.)))
+                            .child(div().w(px(30.)).child("#"))
+                            .child(div().flex_1().min_w(px(200.)).child("Name"))
+                            .child(div().w(px(90.)).text_center().child("Size"))
+                            .child(div().w(px(90.)).child("Status"))
                             .child(
                                 div()
-                                    .w(px(160.))
-                                    .pr(px(44.))
+                                    .w(px(110.))
                                     .text_center()
                                     .child("Progress"),
                             )
-                            .child(div().w(px(76.)).text_center().child("Download"))
-                            .child(div().w(px(96.)).text_center().child("Added"))
-                            .child(div().w(px(18.))),
+                            .child(div().w(px(90.)).text_center().child("Download"))
+                            .child(div().w(px(110.)).text_center().child("Added / ETA"))
+                            .child(div().w(px(20.))),
                     )
                     .child(
                         div()
@@ -1412,30 +1600,43 @@ impl Render for AppView {
                             .flex_col()
                             .overflow_y_scrollbar()
                             .when(self.downloads.is_empty(), |this| {
-                                this.items_center().justify_center().child(
-                                    v_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(div().text_color(muted).child(
-                                            Icon::default().data(PAPER_PLANE_SVG).size(px(24.)),
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .text_color(secondary)
-                                                .child("Waiting for media"),
-                                        )
-                                        .child(div().text_xs().text_color(muted).child(
-                                            "Send a photo, video, or file to the linked chat",
-                                        )),
-                                )
+                                this.items_center()
+                                    .justify_center()
+                                    .child(
+                                        v_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_color(on_surface_variant)
+                                                    .child(
+                                                        Icon::default()
+                                                            .data(PAPER_PLANE_SVG)
+                                                            .size(px(24.)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(on_surface_variant)
+                                                    .child("Waiting for media"),
+                                            )
+                                            .child(div().text_xs().text_color(on_surface_variant).child(
+                                                "Send a photo, video, or file to the linked chat",
+                                            )),
+                                    )
                             })
                             .when(!self.downloads.is_empty(), |this| {
                                 this.children(
-                                    self.downloads.iter().map(|row| self.render_row(row, cx)),
+                                    self.downloads
+                                        .iter()
+                                        .map(|row| self.render_row(row, cx)),
                                 )
                             }),
                     ),
+            )
+            .child(
+                self.render_chunk_panel(window, cx),
             )
             .when(self.show_settings, |this| {
                 this.child(self.render_settings(window, cx))
@@ -1444,14 +1645,59 @@ impl Render for AppView {
 }
 impl AppView {
     fn render_row(&self, row: &DownloadRow, cx: &Context<Self>) -> impl IntoElement {
+        let surface = rgb(0x0f141a);
+        let surface_container = rgb(0x19202a);
+        let surface_container_high = rgb(0x212936);
+        let surface_container_highest = rgb(0x2a3444);
+        let primary = rgb(0x2aabee);
+        let primary_container = rgb(0x0f3448);
+        let on_primary_container = rgb(0x89ceff);
+        let success = rgb(0x22c55e);
+        let success_container = rgb(0x0f291a);
+        let on_success_container = rgb(0x4ade80);
+        let warning = rgb(0xf59e0b);
+        let warning_container = rgb(0x2c200b);
+        let on_warning_container = rgb(0xfbbf24);
+        let error = rgb(0xef4444);
+        let error_container = rgb(0x2d1416);
+        let on_error_container = rgb(0xfca5a5);
+        let on_surface = rgb(0xe6edf3);
+        let on_surface_variant = rgb(0x9ba6b2);
+        let outline_variant = rgb(0x26303d);
         let row_id = row.id;
-        let (status_text, status_color) = match row.status {
-            Status::Completed => ("Completed", rgb(0x8b93a6)),
-            Status::Failed => ("Failed", rgb(0xd97070)),
-            Status::Paused => ("Paused", rgb(0xd9a441)),
-            Status::Downloading => ("Downloading", rgb(0x6db2e6)),
-            Status::Queued => ("Queued", rgb(0x8b93a6)),
-            Status::Resolving => ("Resolving", rgb(0x8b93a6)),
+        let is_selected = self.selected_row == Some(row_id);
+        let (status_text, _status_color, chip_bg, chip_text_color) = match row.status {
+            Status::Completed => (
+                "Completed",
+                on_success_container,
+                success_container,
+                on_success_container,
+            ),
+            Status::Failed => (
+                "Failed",
+                on_error_container,
+                error_container,
+                on_error_container,
+            ),
+            Status::Paused => (
+                "Paused",
+                on_warning_container,
+                warning_container,
+                on_warning_container,
+            ),
+            Status::Downloading => (
+                "Downloading",
+                on_primary_container,
+                primary_container,
+                on_primary_container,
+            ),
+            Status::Queued => ("Queued", on_surface_variant, surface_container, on_surface_variant),
+            Status::Resolving => (
+                "Resolving",
+                on_surface_variant,
+                surface_container,
+                on_surface_variant,
+            ),
         };
         let size_text = if row.size > 0 {
             format!(
@@ -1492,92 +1738,121 @@ impl AppView {
             .items_center()
             .gap_2()
             .px_2()
-            .border_b_1()
-            .border_color(rgb(0x1c202b))
-            .hover(|s| s.bg(rgb(0x151922)))
+            .when(is_selected, |s| {
+                s.bg(primary_container).text_color(on_primary_container)
+            })
+            .when(!is_selected, |s| s.hover(|s| s.bg(surface_container_high)))
             .child(
-                div()
-                    .w(px(16.))
-                    .h(px(14.))
-                    .flex_shrink_0()
-                    .rounded(px(3.))
-                    .border_1()
-                    .border_color(rgb(0x4a5060)),
-            )
-            .child(
-                div()
-                    .id(("toggle", row_id as u64))
-                    .w(px(18.))
-                    .h(px(18.))
-                    .flex_shrink_0()
-                    .rounded(px(4.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(if can_toggle {
-                        rgb(0xb7bdc9)
+                Button::new(("row-select", row_id))
+                    .ghost()
+                    .xsmall()
+                    .text_color(if is_selected {
+                        on_primary_container
                     } else {
-                        rgb(0x4a5060)
+                        on_surface_variant
                     })
-                    .when(can_toggle, |this| {
-                        this.cursor_pointer()
-                            .hover(|s| s.bg(rgb(0x2a3140)))
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.toggle_pause(row_id, cx)
-                            }))
-                    })
-                    .child(Icon::default().data(toggle_icon).size(px(14.))),
+                    .child(
+                        div()
+                            .w(px(16.))
+                            .h(px(14.))
+                            .flex_shrink_0()
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(if is_selected {
+                                primary
+                            } else {
+                                outline_variant
+                            })
+                            .bg(if is_selected { primary } else { surface }),
+                    )
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        let is_sel = this.selected_row == Some(row_id);
+                        this.selected_row = if is_sel { None } else { Some(row_id) };
+                        cx.notify();
+                    })),
             )
             .child(
                 div()
-                    .w(px(24.))
+                    .w(px(30.))
                     .flex_shrink_0()
                     .text_xs()
-                    .text_color(rgb(0x8b93a6))
+                    .text_color(on_surface_variant)
                     .child(row.id.to_string()),
             )
             .child(
                 h_flex()
                     .flex_1()
-                    .min_w(px(160.))
+                    .min_w(px(200.))
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(rgb(0x8b93a6))
-                            .child(Icon::default().data(FOLDER_SVG).size(px(16.))),
-                    )
+                    .when(can_toggle, |h| {
+                        h.child(
+                            Button::new(("row-toggle", row_id))
+                                .ghost()
+                                .xsmall()
+                                .text_color(if is_selected {
+                                    on_primary_container
+                                } else {
+                                    on_surface_variant
+                                })
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.toggle_pause(row_id, cx)
+                                }))
+                                .child(Icon::default().data(toggle_icon).size(px(14.))),
+                        )
+                    })
+                    .when(!can_toggle, |h| {
+                        h.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(on_surface_variant)
+                                .child(Icon::default().data(FOLDER_SVG).size(px(16.))),
+                        )
+                    })
                     .child(
                         div()
                             .truncate()
                             .text_sm()
-                            .text_color(rgb(0xeef0f5))
+                            .text_color(if is_selected {
+                                on_primary_container
+                            } else {
+                                on_surface
+                            })
                             .child(row.name.clone()),
                     ),
             )
             .child(
                 div()
-                    .w(px(112.))
-                    .mr_2()
+                    .w(px(90.))
                     .flex_shrink_0()
                     .text_center()
                     .text_xs()
                     .whitespace_nowrap()
-                    .text_color(rgb(0xb7bdc9))
+                    .text_color(on_surface_variant)
                     .child(size_text),
             )
             .child(
-                div()
-                    .w(px(84.))
+                h_flex()
+                    .w(px(90.))
                     .flex_shrink_0()
-                    .text_xs()
-                    .text_color(status_color)
-                    .child(status_text),
+                    .items_center()
+                    .justify_center()
+                    .h(px(6.))
+                    .px_2()
+                    .rounded_full()
+                    .bg(chip_bg)
+                    .text_color(chip_text_color)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(chip_text_color)
+                            .child(status_text),
+                    ),
             )
             .child(
                 h_flex()
-                    .w(px(160.))
+                    .w(px(110.))
                     .flex_shrink_0()
                     .items_center()
                     .gap_2()
@@ -1586,41 +1861,50 @@ impl AppView {
                             .flex_1()
                             .h(px(6.))
                             .rounded(px(3.))
-                            .bg(rgb(0x252b38))
-                            .child(div().h_full().w(px(bar_fill)).rounded(px(3.)).bg(
-                                if row.paused {
-                                    rgb(0xd9a441)
-                                } else {
-                                    rgb(0x4a9fe0)
-                                },
-                            )),
+                            .bg(surface_container_highest)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(px(bar_fill))
+                                    .rounded(px(3.))
+                                    .bg(if row.paused {
+                                        warning
+                                    } else if row.status == Status::Completed {
+                                        success
+                                    } else if row.status == Status::Failed {
+                                        error
+                                    } else {
+                                        primary
+                                    }),
+                            ),
                     )
                     .child(
                         div()
-                            .w(px(36.))
+                            .w(px(30.))
                             .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_right()
                             .text_xs()
-                            .text_color(rgb(0x8b93a6))
+                            .text_color(on_surface_variant)
                             .child(progress_label),
                     ),
             )
             .child(
                 div()
-                    .w(px(76.))
+                    .w(px(90.))
                     .flex_shrink_0()
                     .text_center()
                     .text_xs()
-                    .text_color(rgb(0xb7bdc9))
+                    .text_color(on_surface_variant)
                     .child(speed_text),
             )
             .child(
                 div()
-                    .w(px(96.))
+                    .w(px(110.))
                     .flex_shrink_0()
                     .text_center()
                     .text_xs()
-                    .text_color(rgb(0x8b93a6))
+                    .text_color(on_surface_variant)
                     .child(
                         if matches!(row.status, Status::Downloading | Status::Paused)
                             && !row.eta_text.is_empty()
@@ -1631,15 +1915,323 @@ impl AppView {
                         },
                     ),
             )
+    }
+
+    fn render_chunk_panel(
+        &self,
+        _window: &mut Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let surface_container_low = rgb(0x141a22);
+        let surface_container = rgb(0x19202a);
+        let surface_container_high = rgb(0x212936);
+        let surface_container_highest = rgb(0x2a3444);
+        let primary = rgb(0x2aabee);
+        let success = rgb(0x22c55e);
+        let warning = rgb(0xf59e0b);
+        let error = rgb(0xef4444);
+        let on_surface = rgb(0xe6edf3);
+        let on_surface_variant = rgb(0x9ba6b2);
+        let outline_variant = rgb(0x26303d);
+        let selected_row = self.selected_row.and_then(|id| {
+            self.downloads.iter().find(|r| r.id == id)
+        });
+        let row_name = selected_row
+            .map(|r| r.name.to_string())
+            .unwrap_or_else(|| "Select a download".to_string());
+        let (chunk_text, pct_text, speed_text, eta_text) = selected_row
+            .map(|r| {
+                let total_chunks = if r.size > 0 {
+                    (r.size.div_ceil(8 * 1024 * 1024)).max(1)
+                } else {
+                    1
+                };
+                let done_chunks = if r.size > 0 {
+                    (r.downloaded.div_ceil(8 * 1024 * 1024)).min(total_chunks)
+                } else {
+                    0
+                };
+                let pct = if r.size > 0 {
+                    ((r.downloaded as f64 / r.size as f64) * 100.0).round() as u64
+                } else {
+                    0
+                };
+                (
+                    format!("Chunk {} / {}", done_chunks, total_chunks),
+                    format!("{}%", pct),
+                    if r.status == Status::Downloading {
+                        format_speed(r.speed)
+                    } else {
+                        "0 B/s".to_string()
+                    },
+                    if matches!(r.status, Status::Downloading | Status::Paused)
+                        && !r.eta_text.is_empty()
+                    {
+                        r.eta_text.to_string()
+                    } else if r.status == Status::Completed {
+                        "Completed".to_string()
+                    } else if r.status == Status::Failed {
+                        "Failed".to_string()
+                    } else {
+                        r.added_at.to_string()
+                    },
+                )
+            })
+            .unwrap_or_else(|| ("—".to_string(), "".to_string(), "0 B/s".to_string(), "".to_string()));
+
+        h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .bg(surface_container_low)
+            .border_t_1()
+            .border_color(outline_variant)
             .child(
                 div()
-                    .w(px(18.))
+                    .h(px(9.))
                     .flex_shrink_0()
-                    .flex()
-                    .justify_center()
-                    .text_color(rgb(0x8b93a6))
-                    .child(Icon::default().data(MORE_VERTICAL_SVG).size(px(14.))),
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .border_b_1()
+                    .border_color(outline_variant)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(on_surface_variant)
+                                    .child("CHUNK ACTIVITY"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(on_surface)
+                                    .truncate()
+                                    .max_w(px(48.))
+                                    .child(row_name),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(on_surface_variant)
+                                    
+                                    .child(chunk_text),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(on_surface_variant)
+                                    
+                                    .child(pct_text),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(on_surface_variant)
+                                    
+                                    .child(speed_text),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(on_surface_variant)
+                                    
+                                    .child(eta_text),
+                            ),
+                    )
+                    .child(
+                            Button::new("chunk-collapse")
+                                .ghost()
+                                .xsmall()
+                                .text_color(if self.chunk_panel_collapsed {
+                                    surface_container_high
+                                } else {
+                                    primary
+                                })
+                                .child(
+                                    div()
+                                        .w(px(6.))
+                                        .h(px(6.))
+                                        .rounded_sm()
+                                        .bg(if self.chunk_panel_collapsed {
+                                            surface_container_high
+                                        } else {
+                                            primary
+                                        }),
+                                )
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.chunk_panel_collapsed =
+                                        !this.chunk_panel_collapsed;
+                                    cx.notify();
+                                })),
+                    ),
             )
+            .when(!self.chunk_panel_collapsed, |this| {
+                let selected_row = self.selected_row.and_then(|id| {
+                    self.downloads.iter().find(|r| r.id == id)
+                });
+                let (done_count, total_count) = selected_row
+                    .map(|r| {
+                        let total = if r.size > 0 {
+                            (r.size.div_ceil(8 * 1024 * 1024)).max(1)
+                        } else {
+                            1
+                        };
+                        let done = if r.size > 0 {
+                            (r.downloaded.div_ceil(8 * 1024 * 1024)).min(total)
+                        } else {
+                            0
+                        };
+                        (done, total)
+                    })
+                    .unwrap_or((0, 1));
+                let bots: Vec<String> = self.bot_usernames.clone();
+
+                // Build chunk tiles
+                let chunk_tiles: Vec<gpui_kit::AnyElement> = (0..90)
+                    .map(|i| {
+                        let cls = if i < done_count {
+                            success
+                        } else if selected_row
+                            .map(|r| r.status == Status::Downloading)
+                            .unwrap_or(false)
+                            && i == done_count
+                        {
+                            primary
+                        } else if selected_row
+                            .map(|r| r.status == Status::Paused)
+                            .unwrap_or(false)
+                            && i < total_count
+                        {
+                            warning
+                        } else if selected_row
+                            .map(|r| r.status == Status::Failed)
+                            .unwrap_or(false)
+                            && i < 4
+                        {
+                            error
+                        } else {
+                            surface_container_highest
+                        };
+                        div()
+                            .w(px(2.5))
+                            .h(px(2.5))
+                            .rounded_xs()
+                            .bg(cls)
+                            .into_any_element()
+                    })
+                    .collect();
+
+                // Build bot lanes
+                let bot_lanes: Vec<gpui_kit::AnyElement> = bots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| {
+                        let pct = selected_row
+                            .map(|r| {
+                                if r.size > 0 && !r.per_source.is_empty() {
+                                    let src = r.per_source.get(i).copied().unwrap_or(0);
+                                    ((src as f64 / r.size as f64) * 100.0).round() as u64
+                                } else {
+                                    0
+                                }
+                            })
+                            .unwrap_or(0);
+                        let speed = selected_row
+                            .map(|r| {
+                                if r.status == Status::Downloading && i < r.per_source.len() {
+                                    format_speed(r.speed / r.per_source.len() as f64)
+                                } else {
+                                    "0 B/s".to_string()
+                                }
+                            })
+                            .unwrap_or_else(|| "0 B/s".to_string());
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.))
+                            .bg(surface_container)
+                            .border_1()
+                            .border_color(outline_variant)
+                            .child(
+                                div()
+                                    .size(px(4.))
+                                    .rounded_full()
+                                    .bg(primary),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(on_surface)
+                                    .truncate()
+                                    .child(format!("@{}", name)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(14.))
+                                    .h(px(1.))
+                                    .rounded_full()
+                                    .bg(surface_container_highest)
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(px(pct as f32 * 0.14))
+                                            .rounded_full()
+                                            .bg(primary),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(12.))
+                                    .text_xs()
+                                    .text_color(on_surface_variant)
+                                    
+                                    .child(format!("#{}", i + 1)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(32.))
+                                    .text_xs()
+                                    .text_color(on_surface_variant)
+                                    
+                                    .child(speed),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .children(chunk_tiles),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .flex_auto()
+                                .pb_0()
+                                .children(bot_lanes),
+                        ),
+                )
+            })
     }
 
     fn render_settings(&self, _window: &mut Window, cx: &Context<Self>) -> impl IntoElement {
@@ -1930,7 +2522,12 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(900.0), px(560.0))),
-                ..TitleBar::window_options()
+                titlebar: Some(TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                ..Default::default()
             },
             cx,
             |window, cx| {
