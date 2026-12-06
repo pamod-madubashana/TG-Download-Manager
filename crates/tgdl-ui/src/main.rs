@@ -11,7 +11,6 @@ use gpui_kit::{
     WindowOptions, div, prelude::*, px, rgb, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -22,7 +21,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 use tgdl_core::QueueStatus as Status;
 use tgdl_core::bots::{QueuedFile, SharedClients, add_bots, chat_title, ensure_chat, listener};
-use tgdl_core::download::{DownloadManager, DownloadState, ManagerOptions, verify_access};
+use tgdl_core::download::{DownloadManager, DownloadState, ManagerOptions};
 use tgdl_core::source::ChunkSource;
 use tgdl_core::source::telegram::TelegramSource;
 use tgdl_core::{
@@ -1071,18 +1070,8 @@ async fn run_download(
         candidates.push((name.to_string(), Arc::new(source)));
     }
     let meta = meta.ok_or("no sources")?;
-    let mut sources = Vec::new();
-    for (name, source) in candidates {
-        match verify_access(source.as_ref(), meta.size).await {
-            Ok(()) => sources.push(source),
-            Err(error) => {
-                tracing::warn!(bot = %name, error = %error, "ui: source access check failed");
-            }
-        }
-    }
-    if sources.is_empty() {
-        return Err("no healthy sources".into());
-    }
+    let sources: Vec<Arc<dyn ChunkSource>> =
+        candidates.into_iter().map(|(_, source)| source).collect();
     manager
         .transition(DownloadState::Planning)
         .map_err(|e| e.to_string())?;
