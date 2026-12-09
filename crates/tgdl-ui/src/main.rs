@@ -36,11 +36,6 @@ const FOLDER_SVG: &[u8] = include_bytes!("../assets/icons/folder.svg");
 const PAUSE_SVG: &[u8] = include_bytes!("../assets/icons/pause.svg");
 const PLAY_SVG: &[u8] = include_bytes!("../assets/icons/play.svg");
 const PAPER_PLANE_SVG: &[u8] = include_bytes!("../assets/icons/paper-plane.svg");
-const SETTINGS_SVG: &[u8] = include_bytes!("../assets/icons/settings.svg");
-const WINDOW_MINIMIZE_SVG: &[u8] = include_bytes!("../assets/icons/window-minimize.svg");
-const WINDOW_MAXIMIZE_SVG: &[u8] = include_bytes!("../assets/icons/window-maximize.svg");
-const WINDOW_RESTORE_SVG: &[u8] = include_bytes!("../assets/icons/window-restore.svg");
-const WINDOW_CLOSE_SVG: &[u8] = include_bytes!("../assets/icons/window-close.svg");
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\TGDownloadManager_SingleInstance";
 const SINGLE_INSTANCE_PORT: u16 = 54321;
 static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -55,10 +50,49 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct WinRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
     fn SetForegroundWindow(hwnd: isize) -> i32;
+    fn GetWindowRect(hwnd: isize, lp_rect: *mut WinRect) -> i32;
+    fn SetWindowPos(
+        hwnd: isize,
+        insert_after: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> i32;
+}
+
+/// gpui-fast keeps stale cached layout for right-anchored elements after a
+/// maximize -> restore resize, leaving them painted at their maximized
+/// positions (off the restored window). A real size change forces a fresh
+/// WM_SIZE and relayout, so nudge the width by one pixel and back.
+fn nudge_relayout(hwnd: isize) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        unsafe {
+            let mut rect = WinRect::default();
+            if GetWindowRect(hwnd, &mut rect) != 0 {
+                let width = rect.right - rect.left;
+                let height = rect.bottom - rect.top;
+                SetWindowPos(hwnd, 0, rect.left, rect.top, width + 1, height, 0x0004);
+                std::thread::sleep(Duration::from_millis(50));
+                SetWindowPos(hwnd, 0, rect.left, rect.top, width, height, 0x0004);
+            }
+        }
+    });
 }
 
 #[repr(C)]
@@ -1139,7 +1173,7 @@ impl Render for AppView {
         let surface_container_highest = rgb(0x2a3444);
         let primary = rgb(0x2aabee);
         let success = rgb(0x22c55e);
-        let primary_container = rgb(0x0f3448);
+        let _primary_container = rgb(0x0f3448);
         let on_primary_container = rgb(0x89ceff);
         let on_surface = rgb(0xe6edf3);
         let on_surface_variant = rgb(0x9ba6b2);
@@ -1167,13 +1201,13 @@ impl Render for AppView {
                     .px_2()
                     .gap_2()
                     .items_center()
-                    .window_control_area(WindowControlArea::Drag)
                     .child(
                         div()
                             .flex()
                             .flex_1()
                             .items_center()
                             .gap_2()
+                            .window_control_area(WindowControlArea::Drag)
                             .child(
                                 div()
                                     .size(px(5.))
@@ -1192,60 +1226,90 @@ impl Render for AppView {
                             ),
                     )
                     .child(
-                        Button::new("settings-gear")
-                            .icon(Icon::default().data(SETTINGS_SVG).size(px(14.)))
-                            .ghost()
-                            .xsmall()
+                        // Plain divs, not Buttons: gpui-fast replays a cached
+                        // Button subtree at stale bounds after a
+                        // maximize/restore resize, leaving the controls
+                        // painted off-window (invisible) until restart.
+                        div()
+                            .id("settings-gear")
+                            .w(px(20.))
+                            .h(px(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .text_sm()
                             .text_color(on_surface_variant)
-                            .accessibility_label("Settings")
+                            .hover(|this| this.bg(surface_container_highest))
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.show_settings = true;
                                 cx.notify();
-                            })),
+                            }))
+                            .child("⚙"),
                     )
                     .child(
-                        Button::new("window-minimize")
-                            .icon(Icon::default().data(WINDOW_MINIMIZE_SVG).size(px(14.)))
-                            .ghost()
-                            .xsmall()
+                        div()
+                            .id("window-minimize")
+                            .w(px(20.))
+                            .h(px(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .text_sm()
                             .text_color(on_surface_variant)
-                            .accessibility_label("Minimize")
+                            .hover(|this| this.bg(surface_container_highest))
                             .on_click(cx.listener(|_, _, window, cx| {
                                 window.minimize_window();
                                 cx.notify();
-                            })),
+                            }))
+                            .child("—"),
                     )
                     .child(
-                        Button::new("window-zoom")
-                            .icon(
-                                Icon::default()
-                                    .data(if window.is_maximized() {
-                                        WINDOW_RESTORE_SVG
-                                    } else {
-                                        WINDOW_MAXIMIZE_SVG
-                                    })
-                                    .size(px(14.)),
-                            )
-                            .ghost()
-                            .xsmall()
+                        div()
+                            .id("window-zoom")
+                            .w(px(20.))
+                            .h(px(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .text_sm()
                             .text_color(on_surface_variant)
-                            .accessibility_label(if window.is_maximized() {
-                                "Restore"
-                            } else {
-                                "Maximize"
-                            })
+                            .hover(|this| this.bg(surface_container_highest))
                             .on_click(cx.listener(|_, _, window, cx| {
-                                window.zoom_window();
+                                if window.is_maximized() {
+                                    // GPUI's Windows `zoom()` only ever sends
+                                    // `SW_MAXIMIZE`; restore explicitly.
+                                    if let Ok(handle) = HasWindowHandle::window_handle(window)
+                                        && let RawWindowHandle::Win32(win32) = handle.as_raw()
+                                    {
+                                        unsafe {
+                                            let _ = ShowWindow(win32.hwnd.get(), 9); // SW_RESTORE
+                                        }
+                                        nudge_relayout(win32.hwnd.get());
+                                    } else {
+                                        window.zoom_window();
+                                    }
+                                } else {
+                                    window.zoom_window();
+                                }
                                 cx.notify();
-                            })),
+                            }))
+                            .child(if window.is_maximized() { "❐" } else { "□" }),
                     )
                     .child(
-                        Button::new("window-close")
-                            .icon(Icon::default().data(WINDOW_CLOSE_SVG).size(px(14.)))
-                            .ghost()
-                            .xsmall()
+                        div()
+                            .id("window-close")
+                            .w(px(20.))
+                            .h(px(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .text_sm()
                             .text_color(on_surface_variant)
-                            .accessibility_label("Close")
+                            .hover(|this| this.bg(surface_container_highest))
                             .on_click(cx.listener(|this, _, window, _cx| {
                                 this.save_queue();
                                 if let Ok(handle) = HasWindowHandle::window_handle(window)
@@ -1257,7 +1321,8 @@ impl Render for AppView {
                                 } else {
                                     window.remove_window();
                                 }
-                            })),
+                            }))
+                            .child("×"),
                     ),
             )
             .child(
@@ -1351,7 +1416,7 @@ impl Render for AppView {
                     .child(
                         div()
                             .relative()
-                            .w(px(52.))
+                            .w(px(220.))
                             .h(px(28.))
                             .flex_shrink_0()
                             .child(
@@ -1367,16 +1432,7 @@ impl Render for AppView {
                                     .pl_2()
                                     .pr_7()
                                     .text_color(on_surface),
-                            )
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .right_2()
-                                            .top_1_2()
-                                            .text_xs()
-                                            .text_color(on_surface_variant)
-                                            .child("🔍"),
-                                    ),
+                            ),
                     )
                     .child(
                         div()
@@ -1530,32 +1586,6 @@ impl Render for AppView {
                                 this.child(popover)
                             }),
                     )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .h(px(28.))
-                                    .px_2()
-                                    .rounded_full()
-                                    .bg(primary_container)
-                            .border_1()
-                            .border_color(outline_variant)
-                            .child(
-                                div()
-                                    .size(px(2.))
-                                    .rounded_full()
-                                    .bg(primary)
-                                    )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(on_primary_container)
-                                    
-                                    .child(format!("Downloading {}", self.status)),
-                            ),
-                    ),
             )
             .child(
                 div()
@@ -1720,7 +1750,7 @@ impl AppView {
         };
         let can_toggle = matches!(
             row.status,
-            Status::Downloading | Status::Paused | Status::Failed
+            Status::Downloading | Status::Paused | Status::Failed | Status::Resolving
         );
         let progress_pct = if row.size > 0 {
             ((row.downloaded.min(row.size) as f64 / row.size as f64) * 100.0).clamp(0.0, 100.0)
